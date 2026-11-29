@@ -262,6 +262,2037 @@ local MiscellaneousTab = Window:CreateTab("⚡ Miscellaneous", 4483362458)
 -- ==================== =================================
 -- ==================== =================================
 -- ==================== =================================
+--====================================================================
+-- SID ULTIMATE ADDON | BATTLEPASS PREVIEWER + SMOOTH 3D TRY-ON STUDIO V2
+-- * Arrow Navigation Bar (◀ Prev / Next ▶) — No Finicky Slider
+-- * Auto-Hides Currently Equipped Clothes/Weapons (Zero Overlap!)
+-- * Works on Both 3D Studio Rig & Real Character Visual Toggle
+-- * Fast Caching + Non-Blocking Icon Loader + Background Pre-Fetch
+--====================================================================
+do
+    local TargetWindow = Window -- Apni main script ke Window variable ka naam
+    if not TargetWindow or type(TargetWindow.CreateTab) ~= "function" then
+        warn("[BP 3D Studio] Window variable nahi mila! Is code ko CreateWindow ke neeche paste karo.")
+        return
+    end
+
+    local Players = game:GetService("Players")
+    local RS = game:GetService("ReplicatedStorage")
+    local RunService = game:GetService("RunService")
+    local UIS = game:GetService("UserInputService")
+    local CoreGui = game:GetService("CoreGui")
+
+    local LP = Players.LocalPlayer
+
+    local function KeepCap()
+        local fn = setthreadidentity or setidentity or setthreadcontext
+        if type(fn) == "function" then
+            pcall(fn, 8)
+        end
+    end
+
+    -- Runs game ModuleScript calls in a disposable coroutine so UI thread keeps Plugin capability
+    local function RunGame(fn)
+        local done = false
+        local ok, r1, r2, r3 = false, nil, nil, nil
+        task.spawn(function()
+            ok, r1, r2, r3 = pcall(fn)
+            done = true
+        end)
+        if not done then
+            local t0 = os.clock()
+            while not done and (os.clock() - t0 < 8) do
+                RunService.Heartbeat:Wait()
+            end
+        end
+        KeepCap()
+        return ok, r1, r2, r3
+    end
+
+    -- 1. Create Native Sid Ultimate Tab FIRST
+    KeepCap()
+    local BP_TAB_NAME = "Battlepass"
+    local BPTab = TargetWindow:CreateTab(BP_TAB_NAME)
+
+    local function FindSidTabPage()
+        KeepCap()
+        local roots = {}
+        local okH, hui = pcall(function() return gethui and gethui() end)
+        if okH and typeof(hui) == "Instance" then table.insert(roots, hui) end
+        pcall(function() if CoreGui then table.insert(roots, CoreGui) end end)
+        local pg = LP:FindFirstChild("PlayerGui")
+        if pg then table.insert(roots, pg) end
+
+        for _, root in ipairs(roots) do
+            local ok, page = pcall(function()
+                local gui = root:FindFirstChild("SidUltimateUI")
+                local mf = gui and gui:FindFirstChild("MainFrame")
+                local ch = mf and mf:FindFirstChild("ContentHolder")
+                return ch and ch:FindFirstChild("Page_" .. BP_TAB_NAME)
+            end)
+            if ok and page then return page end
+        end
+        return nil
+    end
+
+    local TabPage = FindSidTabPage()
+
+    -- 2. Require Game Modules in Isolated Thread
+    local EventsSys, BPSys, ItemsSys, GuiSys, CurrencySys, CostsMod, ModelProvider
+    local ModulesReady = false
+
+    task.spawn(function()
+        pcall(function() EventsSys = require(RS.Systems.Events) end)
+        pcall(function() BPSys = require(RS.Systems.Battlepass) end)
+        pcall(function() ItemsSys = require(RS.Systems.Items) end)
+        pcall(function() GuiSys = require(RS.Systems.Gui) end)
+        pcall(function() CurrencySys = require(RS.Systems.Currency) end)
+        pcall(function() CostsMod = require(RS.WorldModules.Shops.BattlepassCosts) end)
+        pcall(function() ModelProvider = require(RS.Systems.ModelProvider) end)
+        ModulesReady = true
+    end)
+
+    -- ==========================================
+    -- PURE LUA HELPERS & CACHES
+    -- ==========================================
+    local RewardsCache = {}   -- [evName..":"..seed..":"..reset] = rewardsTable
+    local ItemDataCache = {}  -- [itemName] = {DisplayName, SecondaryLimitedItem, Raw}
+
+    local function CleanHex(hex)
+        return string.lower(string.gsub(tostring(hex or ""), "#", ""))
+    end
+
+    local function HexToColor3(hex)
+        local c = CleanHex(hex)
+        if #c ~= 6 then return Color3.fromRGB(255, 255, 255) end
+        return Color3.fromRGB(
+            tonumber(string.sub(c, 1, 2), 16) or 255,
+            tonumber(string.sub(c, 3, 4), 16) or 255,
+            tonumber(string.sub(c, 5, 6), 16) or 255
+        )
+    end
+
+    local function FormatNum(n)
+        local s = tostring(math.floor(tonumber(n) or 0))
+        while true do
+            local k
+            s, k = string.gsub(s, "^(-?%d+)(%d%d%d)", "%1,%2")
+            if k == 0 then break end
+        end
+        return s
+    end
+
+    local function GetDyeTag(hex)
+        local low = CleanHex(hex)
+        if low == "ffffff" then return "PURE WHITE" end
+        if low == "000000" then return "PURE BLACK" end
+        return "#" .. string.upper(low)
+    end
+
+    local function GetReadableColor(hex, col)
+        if CleanHex(hex) == "000000" then return Color3.fromRGB(220, 228, 245) end
+        local h, s, v = Color3.toHSV(col)
+        if v < 0.35 then return Color3.fromHSV(h, s * 0.7, 0.80) end
+        return col
+    end
+
+    local function IsPureWhiteOrBlack(hex)
+        local low = CleanHex(hex)
+        if low == "ffffff" then return "WHITE" end
+        if low == "000000" then return "BLACK" end
+        return nil
+    end
+
+    local function AddCorner(inst, r)
+        local c = Instance.new("UICorner")
+        c.CornerRadius = UDim.new(0, r or 8)
+        c.Parent = inst
+        return c
+    end
+
+    local function AddStroke(inst, col, thick, trans)
+        local s = Instance.new("UIStroke")
+        s.Color = col or Color3.fromRGB(52, 62, 90)
+        s.Thickness = thick or 1
+        s.Transparency = trans or 0.30
+        s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+        s.Parent = inst
+        return s
+    end
+
+    -- ==========================================
+    -- FAST BATCHED GAME DATA FETCHERS
+    -- ==========================================
+    local function FetchPassBundle(evName, targetOffset, forceRefresh)
+        local ok, bundle = RunGame(function()
+            local res = { Events = {}, Info = nil, Rewards = nil }
+
+            -- Active events
+            local seen = {}
+            if EventsSys then
+                for _, n in ipairs(EventsSys:GetActiveEvents()) do
+                    local d = EventsSys:GetEventData(n)
+                    if d and d.Battlepass and not seen[n] then
+                        seen[n] = true
+                        table.insert(res.Events, n)
+                    end
+                end
+                local wk = EventsSys:GetWeeklyRotator()
+                if wk and not seen[wk] then
+                    local d = EventsSys:GetEventData(wk)
+                    if d and d.Battlepass then
+                        seen[wk] = true
+                        table.insert(res.Events, wk)
+                    end
+                end
+            end
+
+            local chosen = evName or res.Events[1]
+            if not chosen then return res end
+
+            -- Crystals
+            local myCrystals = nil
+            local pg = LP:FindFirstChild("PlayerGui")
+            local profile = pg and pg:FindFirstChild("Profile")
+            if profile then
+                local direct = profile:FindFirstChild("Crystals")
+                if direct and direct:IsA("ValueBase") and tonumber(direct.Value) then myCrystals = tonumber(direct.Value) end
+                if not myCrystals and tonumber(profile:GetAttribute("Crystals")) then myCrystals = tonumber(profile:GetAttribute("Crystals")) end
+                local cf = not myCrystals and (profile:FindFirstChild("Currency") or profile:FindFirstChild("Currencies"))
+                if cf then
+                    local cv = cf:FindFirstChild("Crystals")
+                    if cv and cv:IsA("ValueBase") and tonumber(cv.Value) then myCrystals = tonumber(cv.Value) end
+                    if not myCrystals and tonumber(cf:GetAttribute("Crystals")) then myCrystals = tonumber(cf:GetAttribute("Crystals")) end
+                end
+            end
+            if not myCrystals and CurrencySys then
+                pcall(function()
+                    if CurrencySys.GetCurrency then myCrystals = tonumber(CurrencySys:GetCurrency(LP, "Crystals"))
+                    elseif CurrencySys.GetCrystals then myCrystals = tonumber(CurrencySys:GetCrystals(LP))
+                    elseif CurrencySys.Get then myCrystals = tonumber(CurrencySys:Get(LP, "Crystals")) end
+                end)
+            end
+            if not myCrystals then myCrystals = tonumber(LP:GetAttribute("Crystals")) end
+
+            -- Full Pass Info
+            local info = {
+                EventName = chosen, Title = tostring(chosen), IsSeasonal = false,
+                Seed = 0, CurReset = 0, HasPremium = false, Progress = 0,
+                AmountPerTier = 1, MaxTiers = 20, CurTier = 0,
+                ClaimedFree = 0, ClaimedPrem = 0, CanResetNow = false,
+                ResetCost = 300, PremiumCost = 500, DoubleXP = false,
+                MyCrystals = myCrystals, ClaimedMap = { Free = {}, Premium = {} },
+            }
+
+            if EventsSys and BPSys then
+                local evData = EventsSys:GetEventData(chosen)
+                if evData and evData.Battlepass then
+                    local bp = evData.Battlepass
+                    info.Title = tostring(evData.Title or chosen)
+                    info.IsSeasonal = (bp.SeasonalBattlepass == true)
+
+                    local seed = EventsSys:GetPlayerWeeklySeed(LP)
+                    if info.IsSeasonal then seed = BPSys:GetTrackSeed(bp, seed) end
+                    info.Seed = tonumber(seed) or 0
+                    info.CurReset = tonumber(BPSys:GetResetCount(LP, chosen)) or 0
+                    info.HasPremium = (BPSys:HasPremium(LP, chosen) == true)
+                    info.Progress = tonumber(BPSys:GetProgress(LP, chosen)) or 0
+                    info.AmountPerTier = tonumber(bp.AmountPerTier) or 1
+                    info.MaxTiers = tonumber(BPSys:GetMaxSlotsForBattlepass(bp)) or (info.IsSeasonal and 50 or 20)
+
+                    if info.AmountPerTier > 0 then
+                        info.CurTier = math.min(math.floor(info.Progress / info.AmountPerTier), info.MaxTiers)
+                    end
+
+                    local cF, cP = 0, 0
+                    for t = 1, info.MaxTiers do
+                        if BPSys:HasClaimedSlot(LP, chosen, t, false) == true then
+                            cF += 1; info.ClaimedMap.Free[t] = true
+                        end
+                        if BPSys:HasClaimedSlot(LP, chosen, t, true) == true then
+                            cP += 1; info.ClaimedMap.Premium[t] = true
+                        end
+                    end
+                    info.ClaimedFree, info.ClaimedPrem = cF, cP
+
+                    pcall(function() info.CanResetNow = (BPSys:CanResetBattlepass(LP, chosen) == true) end)
+                    local rCost
+                    pcall(function() rCost = BPSys:GetResetCostForBattlepass(bp) end)
+                    info.ResetCost = tonumber(rCost)
+                        or (CostsMod and (info.IsSeasonal and CostsMod.SEASONAL_RESET_COST_IN_CRYSTALS or CostsMod.RESET_COST_IN_CRYSTALS))
+                        or (info.IsSeasonal and 900 or 300)
+                    info.PremiumCost = (CostsMod and (info.IsSeasonal and CostsMod.SEASONAL_PREMIUM_COST_IN_CRYSTALS or CostsMod.PREMIUM_COST_IN_CRYSTALS))
+                        or (info.IsSeasonal and 2200 or 500)
+                    pcall(function() info.DoubleXP = (BPSys:DoubleXPActive() == true) end)
+                end
+            end
+
+            res.Info = info
+
+            -- Fetch Rewards (with Cache)
+            local targetReset = math.max(0, info.CurReset + (targetOffset or 1))
+            local cacheKey = string.format("%s:%d:%d", chosen, info.Seed, targetReset)
+            local rewards = (not forceRefresh) and RewardsCache[cacheKey] or nil
+            if not rewards and BPSys then
+                rewards = BPSys:GetRewards(chosen, info.Seed, targetReset)
+                if type(rewards) == "table" then
+                    RewardsCache[cacheKey] = rewards
+                end
+            end
+            res.Rewards = rewards
+
+            -- Batch-cache ItemData for every reward in this reset in 1 single pass!
+            if type(rewards) == "table" and ItemsSys then
+                for _, trackList in ipairs({rewards.Premium or {}, rewards.Free or {}}) do
+                    for _, item in pairs(trackList) do
+                        local nm = item and item.ItemName
+                        if nm and not ItemDataCache[nm] then
+                            local okD, d = pcall(function() return ItemsSys:GetItemData(nm) end)
+                            if okD and type(d) == "table" then
+                                ItemDataCache[nm] = {
+                                    DisplayName = tostring(d.DisplayName or d.Name or nm),
+                                    SecondaryLimitedItem = d.SecondaryLimitedItem,
+                                    Raw = d,
+                                }
+                                if d.SecondaryLimitedItem and not ItemDataCache[d.SecondaryLimitedItem] then
+                                    local okS, sd = pcall(function() return ItemsSys:GetItemData(d.SecondaryLimitedItem) end)
+                                    if okS and type(sd) == "table" then
+                                        ItemDataCache[d.SecondaryLimitedItem] = {
+                                            DisplayName = tostring(sd.DisplayName or sd.Name or d.SecondaryLimitedItem),
+                                            Raw = sd,
+                                        }
+                                    end
+                                end
+                            else
+                                ItemDataCache[nm] = { DisplayName = tostring(nm), Raw = nil }
+                            end
+                        end
+                    end
+                end
+            end
+
+            return res
+        end)
+
+        return (ok and type(bundle) == "table") and bundle or nil
+    end
+
+    local function GetCachedItemInfo(itemName)
+        local cached = ItemDataCache[itemName]
+        if cached then return cached.DisplayName, cached.Raw, cached.SecondaryLimitedItem end
+        local ok, nice, raw, sec = RunGame(function()
+            if ItemsSys then
+                local d = ItemsSys:GetItemData(itemName)
+                if type(d) == "table" then
+                    return tostring(d.DisplayName or d.Name or itemName), d, d.SecondaryLimitedItem
+                end
+            end
+            return tostring(itemName), nil, nil
+        end)
+        if ok then
+            ItemDataCache[itemName] = { DisplayName = nice, Raw = raw, SecondaryLimitedItem = sec }
+            return nice, raw, sec
+        end
+        return tostring(itemName), nil, nil
+    end
+
+    local function CreateRealItemIcon(itemName, dyeHex, parentFrame)
+        local ok, icon = RunGame(function()
+            if not GuiSys then return nil end
+            local invView = GuiSys:Get("Inventory")
+            if not (invView and invView.GetItemIcon) then return nil end
+
+            local fakeVal = Instance.new("IntValue")
+            fakeVal.Name = tostring(itemName)
+            if dyeHex and #tostring(dyeHex) > 0 then
+                local dyeVal = Instance.new("StringValue")
+                dyeVal.Name = "Dye"
+                dyeVal.Value = tostring(dyeHex)
+                dyeVal.Parent = fakeVal
+            end
+
+            local created = invView:GetItemIcon(fakeVal)
+            if created then fakeVal.Parent = created end
+            return created
+        end)
+
+        if ok and icon then
+            KeepCap()
+            pcall(function()
+                icon.Size = UDim2.fromScale(1, 1)
+                icon.Position = UDim2.fromScale(0.5, 0.5)
+                icon.AnchorPoint = Vector2.new(0.5, 0.5)
+                if parentFrame and parentFrame.Parent then
+                    icon.Parent = parentFrame
+                elseif parentFrame then
+                    icon:Destroy()
+                end
+            end)
+            return icon
+        end
+        return nil
+    end
+
+    -- ==========================================
+    -- ZERO-OVERLAP CLOTHES/WEAPON HIDE & RESTORE ENGINE
+    -- ==========================================
+    local BaseBodyParts = {
+        HumanoidRootPart = true, Head = true, UpperTorso = true, LowerTorso = true, Torso = true,
+        LeftUpperArm = true, LeftLowerArm = true, LeftHand = true, ["Left Arm"] = true,
+        RightUpperArm = true, RightLowerArm = true, RightHand = true, ["Right Arm"] = true,
+        LeftUpperLeg = true, LeftLowerLeg = true, LeftFoot = true, ["Left Leg"] = true,
+        RightUpperLeg = true, RightLowerLeg = true, RightFoot = true, ["Right Leg"] = true,
+    }
+
+    local BodyOutfitLimbs = {
+        UpperTorso = true, LowerTorso = true, Torso = true,
+        LeftUpperArm = true, LeftLowerArm = true, ["Left Arm"] = true,
+        RightUpperArm = true, RightLowerArm = true, ["Right Arm"] = true,
+        LeftUpperLeg = true, LeftLowerLeg = true, LeftFoot = true, ["Left Leg"] = true,
+        RightUpperLeg = true, RightLowerLeg = true, RightFoot = true, ["Right Leg"] = true,
+    }
+
+    local WeaponHandLimbs = {
+        RightHand = true, LeftHand = true, ["Right Arm"] = true, ["Left Arm"] = true,
+    }
+
+    local KeepHeadAccessoryTypes = {
+        [Enum.AccessoryType.Hair] = true,
+        [Enum.AccessoryType.Face] = true,
+        [Enum.AccessoryType.Eyebrow] = true,
+        [Enum.AccessoryType.Eyelash] = true,
+    }
+
+    local function DetectItemCategory(itemName, itemData)
+        local low = string.lower(tostring(itemName or ""))
+        local cat = itemData and string.lower(tostring(itemData.Type or itemData.Category or itemData.Slot or "")) or ""
+
+        if string.find(cat, "weapon", 1, true) or string.find(cat, "left", 1, true) or string.find(cat, "right", 1, true) then
+            return "WEAPON"
+        end
+        for _, kw in ipairs({"sword", "wand", "staff", "scepter", "blade", "axe", "scythe", "bow", "dagger", "hammer", "spear", "katana", "trident", "claw", "weapon", "greatsword", "shield"}) do
+            if string.find(low, kw, 1, true) then return "WEAPON" end
+        end
+
+        if string.find(cat, "head", 1, true) or string.find(cat, "helmet", 1, true) or string.find(cat, "hat", 1, true) then
+            return "HEAD"
+        end
+        for _, kw in ipairs({"helmet", "crown", "hat", "hood", "mask", "halo", "horns", "headpiece"}) do
+            if string.find(low, kw, 1, true) then return "HEAD" end
+        end
+
+        return "OUTFIT"
+    end
+
+    -- Reads currently equipped cosmetic/gear names from PlayerGui.Profile.Equipped
+    local function GetEquippedSlotNames()
+        local map = { OUTFIT = {}, WEAPON = {}, HEAD = {} }
+        pcall(function()
+            local pg = LP:FindFirstChild("PlayerGui")
+            local eq = pg and pg:FindFirstChild("Profile") and pg.Profile:FindFirstChild("Equipped")
+            if not eq then return end
+            for _, slotFolder in ipairs(eq:GetChildren()) do
+                local sLow = string.lower(slotFolder.Name)
+                local cat = "OUTFIT"
+                if string.find(sLow, "left", 1, true) or string.find(sLow, "right", 1, true) or string.find(sLow, "weapon", 1, true) then
+                    cat = "WEAPON"
+                elseif string.find(sLow, "head", 1, true) or string.find(sLow, "hat", 1, true) or string.find(sLow, "helm", 1, true) then
+                    cat = "HEAD"
+                end
+                for _, itemObj in ipairs(slotFolder:GetChildren()) do
+                    map[cat][string.lower(itemObj.Name)] = true
+                end
+            end
+        end)
+        return map
+    end
+
+    local function HideVisualSubtree(root, store)
+        if not root then return end
+        local function hideOne(obj)
+            if store.Seen[obj] then return end
+            if obj:IsA("BasePart") then
+                store.Seen[obj] = true
+                table.insert(store.Records, {
+                    Obj = obj, Kind = "Part",
+                    Trans = obj.Transparency,
+                    LTM = obj.LocalTransparencyModifier,
+                })
+                obj.Transparency = 1
+                pcall(function() obj.LocalTransparencyModifier = 1 end)
+            elseif obj:IsA("Decal") or obj:IsA("Texture") then
+                store.Seen[obj] = true
+                table.insert(store.Records, { Obj = obj, Kind = "Decal", Trans = obj.Transparency })
+                obj.Transparency = 1
+            elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") or obj:IsA("Light") then
+                store.Seen[obj] = true
+                table.insert(store.Records, { Obj = obj, Kind = "Effect", Enabled = obj.Enabled })
+                obj.Enabled = false
+            end
+        end
+
+        hideOne(root)
+        for _, d in ipairs(root:GetDescendants()) do
+            hideOne(d)
+        end
+    end
+
+    local function GetAttachedLimbName(inst)
+        local function checkJoint(j)
+            if j:IsA("Weld") or j:IsA("WeldConstraint") or j:IsA("Motor6D") then
+                local p0, p1 = j.Part0, j.Part1
+                if p0 and BaseBodyParts[p0.Name] and not p0:IsDescendantOf(inst) then return p0.Name end
+                if p1 and BaseBodyParts[p1.Name] and not p1:IsDescendantOf(inst) then return p1.Name end
+            end
+            return nil
+        end
+        for _, d in ipairs(inst:GetDescendants()) do
+            local hit = checkJoint(d)
+            if hit then return hit end
+        end
+        return nil
+    end
+
+    local function HideExistingCategoryOnRig(rig, category, store)
+        if not (rig and rig.Parent) then return end
+        store.Records = store.Records or {}
+        store.Seen = store.Seen or {}
+
+        local eqNames = GetEquippedSlotNames()
+
+        -- 1. Hide Classic Shirt / Pants / ShirtGraphic for OUTFIT
+        if category == "OUTFIT" then
+            for _, c in ipairs(rig:GetChildren()) do
+                if c:IsA("Shirt") and not store.Seen[c] then
+                    store.Seen[c] = true
+                    table.insert(store.Records, { Obj = c, Kind = "Shirt", Val = c.ShirtTemplate })
+                    c.ShirtTemplate = ""
+                elseif c:IsA("Pants") and not store.Seen[c] then
+                    store.Seen[c] = true
+                    table.insert(store.Records, { Obj = c, Kind = "Pants", Val = c.PantsTemplate })
+                    c.PantsTemplate = ""
+                elseif c:IsA("ShirtGraphic") and not store.Seen[c] then
+                    store.Seen[c] = true
+                    table.insert(store.Records, { Obj = c, Kind = "Graphic", Val = c.Graphic })
+                    c.Graphic = ""
+                end
+            end
+        end
+
+        -- 2. Inspect Direct Children of Character (Accessories, Models, Folders, Tools, Extra BaseParts)
+        for _, c in ipairs(rig:GetChildren()) do
+            if string.sub(c.Name, 1, 6) == "TryOn_" then
+                continue
+            end
+            local cLow = string.lower(c.Name)
+
+            if c:IsA("Accessory") then
+                local aType = c.AccessoryType
+                local handle = c:FindFirstChild("Handle")
+                local att = handle and handle:FindFirstChildOfClass("Attachment")
+                local attName = att and att.Name or ""
+                local isHeadAtt = (attName == "HairAttachment" or attName == "FaceFrontAttachment" or attName == "FaceCenterAttachment" or attName == "HatAttachment")
+
+                if category == "OUTFIT" then
+                    if not KeepHeadAccessoryTypes[aType] and aType ~= Enum.AccessoryType.Hat and not isHeadAtt then
+                        HideVisualSubtree(c, store)
+                    end
+                elseif category == "HEAD" then
+                    if aType == Enum.AccessoryType.Hat or attName == "HatAttachment" then
+                        HideVisualSubtree(c, store)
+                    end
+                elseif category == "WEAPON" then
+                    if eqNames.WEAPON[cLow] or string.find(attName, "Grip", 1, true) then
+                        HideVisualSubtree(c, store)
+                    end
+                end
+
+            elseif c:IsA("Tool") then
+                if category == "WEAPON" then
+                    HideVisualSubtree(c, store)
+                end
+
+            elseif c:IsA("Model") or c:IsA("Folder") then
+                local matchedWeapon = eqNames.WEAPON[cLow]
+                    or string.find(cLow, "weapon", 1, true)
+                    or string.find(cLow, "leftcosmetic", 1, true)
+                    or string.find(cLow, "rightcosmetic", 1, true)
+                local matchedHead = eqNames.HEAD[cLow] or string.find(cLow, "helm", 1, true) or string.find(cLow, "hat", 1, true)
+                local matchedOutfit = eqNames.OUTFIT[cLow]
+                    or string.find(cLow, "armor", 1, true)
+                    or string.find(cLow, "cosmetic", 1, true)
+                    or string.find(cLow, "shirt", 1, true)
+                    or string.find(cLow, "pants", 1, true)
+                    or string.find(cLow, "chest", 1, true)
+                    or string.find(cLow, "leg", 1, true)
+                    or string.find(cLow, "outfit", 1, true)
+
+                local limb = GetAttachedLimbName(c)
+
+                if category == "WEAPON" then
+                    if matchedWeapon or (limb and WeaponHandLimbs[limb] and not matchedOutfit) then
+                        HideVisualSubtree(c, store)
+                    end
+                elseif category == "HEAD" then
+                    if matchedHead or limb == "Head" then
+                        HideVisualSubtree(c, store)
+                    end
+                elseif category == "OUTFIT" then
+                    if matchedOutfit or (not matchedWeapon and not matchedHead and (not limb or BodyOutfitLimbs[limb])) then
+                        HideVisualSubtree(c, store)
+                    end
+                end
+
+            elseif c:IsA("BasePart") and not BaseBodyParts[c.Name] then
+                local limb = GetAttachedLimbName(c)
+                if category == "WEAPON" and (eqNames.WEAPON[cLow] or (limb and WeaponHandLimbs[limb])) then
+                    HideVisualSubtree(c, store)
+                elseif category == "HEAD" and (eqNames.HEAD[cLow] or limb == "Head") then
+                    HideVisualSubtree(c, store)
+                elseif category == "OUTFIT" and (not limb or BodyOutfitLimbs[limb]) then
+                    HideVisualSubtree(c, store)
+                end
+            end
+        end
+
+        -- 3. Inspect Children Parented INSIDE Body Limbs (Dungeon Heroes often parents armor/weapon models under limbs!)
+        local limbsToScan = (category == "WEAPON" and WeaponHandLimbs)
+            or (category == "HEAD" and { Head = true })
+            or BodyOutfitLimbs
+
+        for limbName in pairs(limbsToScan) do
+            local limb = rig:FindFirstChild(limbName)
+            if limb and limb:IsA("BasePart") then
+                for _, child in ipairs(limb:GetChildren()) do
+                    if string.sub(child.Name, 1, 6) ~= "TryOn_"
+                        and (child:IsA("Model") or child:IsA("Folder") or child:IsA("BasePart") or child:IsA("Accessory")) then
+                        HideVisualSubtree(child, store)
+                    end
+                end
+            end
+        end
+    end
+
+    local function RestoreHiddenStore(store)
+        if not (store and store.Records) then return end
+        for _, rec in ipairs(store.Records) do
+            local obj = rec.Obj
+            if obj and obj.Parent then
+                pcall(function()
+                    if rec.Kind == "Part" then
+                        obj.Transparency = rec.Trans
+                        obj.LocalTransparencyModifier = rec.LTM or 0
+                    elseif rec.Kind == "Decal" then
+                        obj.Transparency = rec.Trans
+                    elseif rec.Kind == "Effect" then
+                        obj.Enabled = rec.Enabled
+                    elseif rec.Kind == "Shirt" then
+                        obj.ShirtTemplate = rec.Val
+                    elseif rec.Kind == "Pants" then
+                        obj.PantsTemplate = rec.Val
+                    elseif rec.Kind == "Graphic" then
+                        obj.Graphic = rec.Val
+                    end
+                end)
+            end
+        end
+        table.clear(store.Records)
+        if store.Seen then table.clear(store.Seen) end
+    end
+
+    -- ==========================================
+    -- 3D ITEM FETCHING, DYEING & RIG EQUIP
+    -- ==========================================
+    local function StripScriptsAndGui(inst)
+        for _, d in ipairs(inst:GetDescendants()) do
+            if d:IsA("Script") or d:IsA("LocalScript") or d:IsA("Sound")
+                or d:IsA("BillboardGui") or d:IsA("SurfaceGui") or d:IsA("ForceField") then
+                d:Destroy()
+            end
+        end
+    end
+
+    local function ApplyDyeToModel(model, dyeHex)
+        if not (model and type(dyeHex) == "string" and #CleanHex(dyeHex) == 6) then return end
+        local col = HexToColor3(dyeHex)
+
+        local tagged = {}
+        for _, d in ipairs(model:GetDescendants()) do
+            if d:IsA("BasePart") then
+                local low = string.lower(d.Name)
+                if d:GetAttribute("Dye") ~= nil or d:GetAttribute("Dyeable") == true
+                    or d:FindFirstChild("Dye") or string.find(low, "dye", 1, true)
+                    or string.find(low, "primary", 1, true) or string.find(low, "cloth", 1, true) then
+                    table.insert(tagged, d)
+                end
+            end
+        end
+
+        local targets = (#tagged > 0) and tagged or {}
+        if #targets == 0 then
+            for _, d in ipairs(model:GetDescendants()) do
+                if d:IsA("BasePart") then
+                    local low = string.lower(d.Name)
+                    if low ~= "middle" and low ~= "root" and low ~= "handle" and low ~= "hitbox" and d.Transparency < 0.95 then
+                        table.insert(targets, d)
+                    end
+                end
+            end
+            if #targets == 0 and model:IsA("BasePart") then table.insert(targets, model) end
+        end
+
+        for _, p in ipairs(targets) do
+            pcall(function()
+                p.Color = col
+                local mesh = p:FindFirstChildOfClass("SpecialMesh")
+                if mesh then mesh.VertexColor = Vector3.new(col.R, col.G, col.B) end
+            end)
+        end
+    end
+
+    local function Fetch3DItemModel(itemName, dyeHex)
+        -- Method 1: Game's own real dyed ViewportFrame icon
+        local tempIcon = CreateRealItemIcon(itemName, dyeHex, nil)
+        if tempIcon then
+            KeepCap()
+            local vp = tempIcon:IsA("ViewportFrame") and tempIcon or tempIcon:FindFirstChildWhichIsA("ViewportFrame", true)
+            if vp then
+                local wm = vp:FindFirstChildOfClass("WorldModel") or vp
+                for _, child in ipairs(wm:GetChildren()) do
+                    if child:IsA("Model") or child:IsA("BasePart") or child:IsA("Accessory") then
+                        local prevA = child.Archivable
+                        child.Archivable = true
+                        local clone = child:Clone()
+                        child.Archivable = prevA
+                        tempIcon:Destroy()
+                        if clone then
+                            StripScriptsAndGui(clone)
+                            return clone
+                        end
+                    end
+                end
+            end
+            tempIcon:Destroy()
+        end
+
+        -- Method 2: Isolated ModelProvider
+        local okM, mdl = RunGame(function()
+            if not ModelProvider then return nil end
+            local m = ModelProvider:GetModel(itemName)
+            if typeof(m) == "Instance" then
+                local prevA = m.Archivable
+                m.Archivable = true
+                local clone = m:Clone()
+                m.Archivable = prevA
+                return clone
+            end
+            return nil
+        end)
+        if okM and mdl then
+            KeepCap()
+            StripScriptsAndGui(mdl)
+            ApplyDyeToModel(mdl, dyeHex)
+            return mdl
+        end
+
+        -- Method 3: Search ReplicatedStorage
+        KeepCap()
+        for _, folderName in ipairs({"Cosmetics", "Items", "Assets", "Models", "Weapons", "Armor", "Equipment"}) do
+            local root = RS:FindFirstChild(folderName)
+            if root then
+                local found = root:FindFirstChild(itemName, true)
+                if found and (found:IsA("Model") or found:IsA("BasePart") or found:IsA("Accessory") or found:IsA("Shirt") or found:IsA("Pants")) then
+                    local clone = found:Clone()
+                    if clone then
+                        StripScriptsAndGui(clone)
+                        ApplyDyeToModel(clone, dyeHex)
+                        return clone
+                    end
+                end
+            end
+        end
+
+        return nil
+    end
+
+    local function WeldModelToPart(container, targetPart, targetCF)
+        local parts = {}
+        if container:IsA("BasePart") then
+            table.insert(parts, container)
+        else
+            for _, d in ipairs(container:GetDescendants()) do
+                if d:IsA("BasePart") then table.insert(parts, d) end
+            end
+        end
+        if #parts == 0 then return false end
+
+        local pivotPart = (container:IsA("Model") and (
+            container.PrimaryPart
+            or container:FindFirstChild("Middle", true)
+            or container:FindFirstChild("Handle", true)
+            or container:FindFirstChild("Root", true)
+            or container:FindFirstChild("Attach", true)
+        )) or parts[1]
+
+        local baseCF = pivotPart.CFrame
+        for _, p in ipairs(parts) do
+            p.Anchored = false
+            p.CanCollide = false
+            p.Massless = true
+            local rel = baseCF:ToObjectSpace(p.CFrame)
+            p.CFrame = targetCF * rel
+            local w = Instance.new("WeldConstraint")
+            w.Part0 = targetPart
+            w.Part1 = p
+            w.Parent = p
+        end
+        return true
+    end
+
+    local function AttachItemToCharacterRig(rig, itemName, dyeHex, itemData, storageTable)
+        KeepCap()
+        if not (rig and rig.Parent) then return false end
+
+        -- Classic Shirt / Pants template inside itemData
+        if type(itemData) == "table" then
+            if type(itemData.ShirtTemplate) == "string" and #itemData.ShirtTemplate > 0 then
+                local sh = Instance.new("Shirt")
+                sh.Name = "TryOn_Shirt_" .. tostring(itemName)
+                sh.ShirtTemplate = itemData.ShirtTemplate
+                if dyeHex and #CleanHex(dyeHex) == 6 then sh.Color3 = HexToColor3(dyeHex) end
+                sh.Parent = rig
+                table.insert(storageTable, sh)
+                return true
+            end
+            if type(itemData.PantsTemplate) == "string" and #itemData.PantsTemplate > 0 then
+                local pn = Instance.new("Pants")
+                pn.Name = "TryOn_Pants_" .. tostring(itemName)
+                pn.PantsTemplate = itemData.PantsTemplate
+                if dyeHex and #CleanHex(dyeHex) == 6 then pn.Color3 = HexToColor3(dyeHex) end
+                pn.Parent = rig
+                table.insert(storageTable, pn)
+                return true
+            end
+        end
+
+        local mdl = Fetch3DItemModel(itemName, dyeHex)
+        if not mdl then return false end
+        KeepCap()
+        mdl.Name = "TryOn_" .. tostring(itemName)
+
+        if mdl:IsA("Shirt") or mdl:IsA("Pants") then
+            if dyeHex and #CleanHex(dyeHex) == 6 then mdl.Color3 = HexToColor3(dyeHex) end
+            mdl.Parent = rig
+            table.insert(storageTable, mdl)
+            return true
+        end
+
+        if mdl:IsA("Accessory") then
+            local handle = mdl:FindFirstChild("Handle")
+            if handle and handle:IsA("BasePart") then
+                local accAtt = handle:FindFirstChildOfClass("Attachment")
+                local rigAtt = accAtt and rig:FindFirstChild(accAtt.Name, true)
+                local targetPart = (rigAtt and rigAtt.Parent and rigAtt.Parent:IsA("BasePart")) and rigAtt.Parent or rig:FindFirstChild("Head") or rig.PrimaryPart
+                if targetPart then
+                    mdl.Parent = rig
+                    local targetCF = (rigAtt and accAtt) and (rigAtt.WorldCFrame * accAtt.CFrame:Inverse()) or targetPart.CFrame
+                    WeldModelToPart(mdl, targetPart, targetCF)
+                    table.insert(storageTable, mdl)
+                    return true
+                end
+            end
+        end
+
+        -- Multi-Limb Armor / Outfit Model
+        local limbAttached = 0
+        local wrapper = Instance.new("Folder")
+        wrapper.Name = "TryOn_" .. tostring(itemName)
+
+        for _, child in ipairs(mdl:GetChildren()) do
+            if BaseBodyParts[child.Name] then
+                local rigLimb = rig:FindFirstChild(child.Name)
+                if rigLimb and rigLimb:IsA("BasePart") then
+                    local piece = child:Clone()
+                    piece.Parent = wrapper
+                    if WeldModelToPart(piece, rigLimb, rigLimb.CFrame) then
+                        limbAttached += 1
+                    end
+                end
+            end
+        end
+
+        if limbAttached > 0 then
+            wrapper.Parent = rig
+            mdl:Destroy()
+            table.insert(storageTable, wrapper)
+            return true
+        end
+        wrapper:Destroy()
+
+        local cat = DetectItemCategory(itemName, itemData)
+
+        if cat == "WEAPON" then
+            local hand = rig:FindFirstChild("RightHand") or rig:FindFirstChild("Right Arm")
+            if hand and hand:IsA("BasePart") then
+                local gripAtt = hand:FindFirstChild("RightGripAttachment")
+                local gripCF = gripAtt and (gripAtt.WorldCFrame * CFrame.Angles(math.rad(-90), 0, 0)) or (hand.CFrame * CFrame.new(0, -0.5, -0.3) * CFrame.Angles(math.rad(-90), 0, 0))
+                mdl.Parent = rig
+                if WeldModelToPart(mdl, hand, gripCF) then
+                    table.insert(storageTable, mdl)
+                    return true
+                end
+            end
+        elseif cat == "HEAD" then
+            local head = rig:FindFirstChild("Head")
+            if head and head:IsA("BasePart") then
+                mdl.Parent = rig
+                if WeldModelToPart(mdl, head, head.CFrame) then
+                    table.insert(storageTable, mdl)
+                    return true
+                end
+            end
+        end
+
+        local torso = rig:FindFirstChild("UpperTorso") or rig:FindFirstChild("Torso") or rig.PrimaryPart
+        if torso then
+            mdl.Parent = rig
+            if WeldModelToPart(mdl, torso, torso.CFrame) then
+                table.insert(storageTable, mdl)
+                return true
+            end
+        end
+
+        mdl:Destroy()
+        return false
+    end
+
+    -- ==========================================
+    -- STATE & FORWARD DECLARATIONS
+    -- ==========================================
+    local ActiveEvents = {}
+    local CurrentEventName = nil
+    local CurrentResetNum = 0
+    local PreviewOffset = 1
+    local ActiveFilter = "All"
+    local MaxScanAhead = 25
+    local RenderToken = 0
+    local IsScanning = false
+    local CancelScan = false
+    local LiveWearOnChar = false
+
+    -- Category-separated Try-On + Hidden Original tracking (Zero Overlap + Clean Restore!)
+    local EquippedViewportByCat = { OUTFIT = {}, WEAPON = {}, HEAD = {} }
+    local HiddenViewportByCat   = { OUTFIT = {}, WEAPON = {}, HEAD = {} }
+    local EquippedLiveByCat     = { OUTFIT = {}, WEAPON = {}, HEAD = {} }
+    local HiddenLiveByCat       = { OUTFIT = {}, WEAPON = {}, HEAD = {} }
+    local ActiveTriedByCat      = {} -- [cat] = {ItemName, Dye, DisplayName, SecItem}
+    local LastTriedItem         = nil
+
+    local RefreshPreview
+    local RunWhiteBlackScanner
+    local ArrowCenterLbl, PrevArrowBtn, NextArrowBtn
+
+    local function UpdateArrowBarUI()
+        KeepCap()
+        if not ArrowCenterLbl then return end
+        local targetReset = math.max(0, CurrentResetNum + PreviewOffset)
+        if PreviewOffset == 0 then
+            ArrowCenterLbl.Text = string.format("Current Pass (#%d) • Tap +0", targetReset)
+            ArrowCenterLbl.TextColor3 = Color3.fromRGB(125, 255, 175)
+        else
+            ArrowCenterLbl.Text = string.format("Reset #%d (+%d Ahead) • Tap for Now", targetReset, PreviewOffset)
+            ArrowCenterLbl.TextColor3 = Color3.fromRGB(255, 215, 95)
+        end
+        if PrevArrowBtn then
+            PrevArrowBtn.BackgroundTransparency = (PreviewOffset <= 0) and 0.65 or 0.15
+        end
+        if NextArrowBtn then
+            NextArrowBtn.BackgroundTransparency = (PreviewOffset >= MaxScanAhead) and 0.65 or 0.15
+        end
+    end
+
+    -- ==========================================
+    -- NATIVE SID ULTIMATE CONTROLS
+    -- ==========================================
+    BPTab:CreateSection("Live Battlepass Status")
+    local StatusLbl = BPTab:CreateLabel("Loading Battlepass...")
+    local CostLbl = BPTab:CreateLabel("Crystal Cost: Calculating...")
+    local ExtraLbl = BPTab:CreateLabel("BPXP & Seed: Loading...")
+
+    BPTab:CreateSection("Preview Controls")
+    local EventDropRef = BPTab:CreateDropdown({
+        Name = "Active Battlepass",
+        Options = {"Loading..."},
+        CurrentOption = {"Loading..."},
+        MultipleOptions = false,
+        Callback = function(Opt)
+            if type(Opt) == "table" then Opt = Opt[1] end
+            if Opt and Opt ~= "Loading..." and Opt ~= CurrentEventName then
+                CurrentEventName = Opt
+                PreviewOffset = 1
+                UpdateArrowBarUI()
+                if RefreshPreview then task.spawn(RefreshPreview, false) end
+            end
+        end
+    })
+
+    -- CUSTOM ARROW SWITCHER BAR (◀ Prev | Reset # | Next ▶) — Replaces Slider!
+    if TabPage then
+        local ArrowBar = Instance.new("Frame")
+        ArrowBar.Name = "BP_ArrowNavBar"
+        ArrowBar.Size = UDim2.new(1, 0, 0, 38)
+        ArrowBar.BackgroundColor3 = Color3.fromRGB(20, 24, 35)
+        ArrowBar.BackgroundTransparency = 0.22
+        ArrowBar.ZIndex = 7
+        ArrowBar.Parent = TabPage
+        AddCorner(ArrowBar, 9)
+        AddStroke(ArrowBar, Color3.fromRGB(52, 62, 90), 1, 0.35)
+
+        PrevArrowBtn = Instance.new("TextButton")
+        PrevArrowBtn.Size = UDim2.new(0, 74, 0, 28)
+        PrevArrowBtn.Position = UDim2.new(0, 5, 0.5, -14)
+        PrevArrowBtn.BackgroundColor3 = Color3.fromRGB(36, 44, 68)
+        PrevArrowBtn.BackgroundTransparency = 0.15
+        PrevArrowBtn.Font = Enum.Font.GothamBlack
+        PrevArrowBtn.TextSize = 11
+        PrevArrowBtn.TextColor3 = Color3.fromRGB(240, 246, 255)
+        PrevArrowBtn.Text = "◀ Prev"
+        PrevArrowBtn.AutoButtonColor = false
+        PrevArrowBtn.ZIndex = 8
+        PrevArrowBtn.Parent = ArrowBar
+        AddCorner(PrevArrowBtn, 7)
+        AddStroke(PrevArrowBtn, Color3.fromRGB(80, 96, 138), 1, 0.35)
+
+        local CenterBtn = Instance.new("TextButton")
+        CenterBtn.Size = UDim2.new(1, -162, 1, 0)
+        CenterBtn.Position = UDim2.new(0, 81, 0, 0)
+        CenterBtn.BackgroundTransparency = 1
+        CenterBtn.Text = ""
+        CenterBtn.AutoButtonColor = false
+        CenterBtn.ZIndex = 8
+        CenterBtn.Parent = ArrowBar
+
+        ArrowCenterLbl = Instance.new("TextLabel")
+        ArrowCenterLbl.Size = UDim2.fromScale(1, 1)
+        ArrowCenterLbl.BackgroundTransparency = 1
+        ArrowCenterLbl.Font = Enum.Font.GothamBold
+        ArrowCenterLbl.TextSize = 11
+        ArrowCenterLbl.TextColor3 = Color3.fromRGB(255, 215, 95)
+        ArrowCenterLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        ArrowCenterLbl.Text = "Reset #1 (+1 Ahead)"
+        ArrowCenterLbl.ZIndex = 9
+        ArrowCenterLbl.Parent = CenterBtn
+
+        NextArrowBtn = Instance.new("TextButton")
+        NextArrowBtn.Size = UDim2.new(0, 74, 0, 28)
+        NextArrowBtn.Position = UDim2.new(1, -79, 0.5, -14)
+        NextArrowBtn.BackgroundColor3 = Color3.fromRGB(0, 155, 210)
+        NextArrowBtn.BackgroundTransparency = 0.15
+        NextArrowBtn.Font = Enum.Font.GothamBlack
+        NextArrowBtn.TextSize = 11
+        NextArrowBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        NextArrowBtn.Text = "Next ▶"
+        NextArrowBtn.AutoButtonColor = false
+        NextArrowBtn.ZIndex = 8
+        NextArrowBtn.Parent = ArrowBar
+        AddCorner(NextArrowBtn, 7)
+        AddStroke(NextArrowBtn, Color3.fromRGB(0, 224, 255), 1, 0.30)
+
+        PrevArrowBtn.Activated:Connect(function()
+            CancelScan = true
+            if PreviewOffset <= 0 then return end
+            PreviewOffset -= 1
+            UpdateArrowBarUI()
+            if RefreshPreview then task.spawn(RefreshPreview, false) end
+        end)
+
+        NextArrowBtn.Activated:Connect(function()
+            CancelScan = true
+            if PreviewOffset >= MaxScanAhead then return end
+            PreviewOffset += 1
+            UpdateArrowBarUI()
+            if RefreshPreview then task.spawn(RefreshPreview, false) end
+        end)
+
+        CenterBtn.Activated:Connect(function()
+            CancelScan = true
+            PreviewOffset = (PreviewOffset == 0) and 1 or 0
+            UpdateArrowBarUI()
+            if RefreshPreview then task.spawn(RefreshPreview, false) end
+        end)
+    end
+
+    BPTab:CreateDropdown({
+        Name = "Filter Rewards",
+        Options = {"All", "Dyed Only", "Premium", "Free"},
+        CurrentOption = {"All"},
+        MultipleOptions = false,
+        Callback = function(Opt)
+            if type(Opt) == "table" then Opt = Opt[1] end
+            ActiveFilter = (Opt == "Dyed Only") and "Dyed" or (Opt or "All")
+            if RefreshPreview then task.spawn(RefreshPreview, false) end
+        end
+    })
+
+    BPTab:CreateButton({
+        Name = "Find Pure White / Pure Black (+1 to +25)",
+        Callback = function()
+            if RunWhiteBlackScanner then task.spawn(RunWhiteBlackScanner) end
+        end
+    })
+
+    BPTab:CreateButton({
+        Name = "Refresh Live Battlepass & Crystals",
+        Callback = function()
+            table.clear(RewardsCache)
+            if RefreshPreview then task.spawn(RefreshPreview, true) end
+        end
+    })
+
+    -- ==========================================
+    -- SMOOTH 3D AVATAR TRY-ON STUDIO
+    -- ==========================================
+    BPTab:CreateSection("3D Avatar Try-On Studio (Drag to Spin 360)")
+
+    local StudioCard, VP, VPWorld, VPCam, TryOnInfoLbl, TryOnDyeDot
+    local RigModel = nil
+    local ItemInspectModel = nil
+    local ViewMode = "AVATAR"
+    local AutoSpin = true
+    local CamYaw, TargetYaw = math.rad(180), math.rad(180)
+    local CamPitch, TargetPitch = math.rad(8), math.rad(8)
+    local CamDist, TargetDist = 6.2, 6.2
+    local FocusCenter = Vector3.new(0, 0.2, 0)
+    local RenderConn = nil
+
+    local function ClearEquippedList(list)
+        for _, inst in ipairs(list) do
+            pcall(function() if inst and inst.Parent then inst:Destroy() end end)
+        end
+        table.clear(list)
+    end
+
+    local function ClearAllLiveTryOn()
+        for cat, list in pairs(EquippedLiveByCat) do
+            ClearEquippedList(list)
+            RestoreHiddenStore(HiddenLiveByCat[cat])
+        end
+    end
+
+    local function ClearAllViewportTryOn()
+        for cat, list in pairs(EquippedViewportByCat) do
+            ClearEquippedList(list)
+            RestoreHiddenStore(HiddenViewportByCat[cat])
+        end
+    end
+
+    local function Rebuild3DAvatar()
+        KeepCap()
+        if not VPWorld then return end
+        for _, c in ipairs(VPWorld:GetChildren()) do c:Destroy() end
+        for cat in pairs(EquippedViewportByCat) do
+            table.clear(EquippedViewportByCat[cat])
+            HiddenViewportByCat[cat] = {}
+        end
+        RigModel = nil
+        ItemInspectModel = nil
+
+        local char = LP.Character
+        if not char then return end
+
+        local prevArch = char.Archivable
+        char.Archivable = true
+        local clone = char:Clone()
+        char.Archivable = prevArch
+        if not clone then return end
+
+        StripScriptsAndGui(clone)
+        local hum = clone:FindFirstChildOfClass("Humanoid")
+        if hum then
+            hum.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+            hum.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+        end
+
+        for _, p in ipairs(clone:GetDescendants()) do
+            if p:IsA("BasePart") then
+                p.Anchored = true
+                p.CanCollide = false
+            end
+        end
+
+        clone.Parent = VPWorld
+        local cf, size = clone:GetBoundingBox()
+        clone:PivotTo(CFrame.new(0, 0, 0) * (clone:GetPivot() - cf.Position))
+        FocusCenter = Vector3.new(0, 0.15, 0)
+        TargetDist = math.clamp(size.Magnitude * 0.92, 4.5, 9.5)
+        CamDist = TargetDist
+        RigModel = clone
+    end
+
+    local function ShowItemOnlyIn3D(itemName, dyeHex)
+        KeepCap()
+        if not VPWorld then return end
+        if RigModel then RigModel.Parent = nil end
+        if ItemInspectModel then ItemInspectModel:Destroy(); ItemInspectModel = nil end
+
+        local mdl = Fetch3DItemModel(itemName, dyeHex)
+        KeepCap()
+        if not mdl then
+            if RigModel then RigModel.Parent = VPWorld end
+            return
+        end
+
+        local holder = Instance.new("Model")
+        holder.Name = "ItemShowcase"
+        mdl.Parent = holder
+        for _, p in ipairs(holder:GetDescendants()) do
+            if p:IsA("BasePart") then p.Anchored = true; p.CanCollide = false end
+        end
+        holder.Parent = VPWorld
+
+        local cf, size = holder:GetBoundingBox()
+        holder:PivotTo(CFrame.new(0, 0, 0) * (holder:GetPivot() - cf.Position))
+        FocusCenter = Vector3.new(0, 0, 0)
+        TargetDist = math.clamp(size.Magnitude * 1.45, 2.5, 8.5)
+        ItemInspectModel = holder
+    end
+
+    local function EquipTryOnCategoryOnRig(rig, cat, itemEntry, eqMap, hideMap)
+        if not (rig and rig.Parent and itemEntry) then return false end
+        -- 1. Remove previous Try-On item of this same category
+        ClearEquippedList(eqMap[cat])
+
+        -- 2. Hide original equipped clothes/weapons of this category (Zero Overlap!)
+        if not hideMap[cat].Records or #hideMap[cat].Records == 0 then
+            HideExistingCategoryOnRig(rig, cat, hideMap[cat])
+        end
+
+        -- 3. Attach new Try-On item (+ secondary outfit piece if full set)
+        local _, mainData = GetCachedItemInfo(itemEntry.ItemName)
+        local ok1 = AttachItemToCharacterRig(rig, itemEntry.ItemName, itemEntry.Dye, mainData, eqMap[cat])
+        if itemEntry.SecItem then
+            local _, secData = GetCachedItemInfo(itemEntry.SecItem)
+            AttachItemToCharacterRig(rig, itemEntry.SecItem, itemEntry.Dye, secData, eqMap[cat])
+        end
+
+        -- If non-wearable (e.g. Chest), restore original clothes so rig doesn't stay naked
+        if not ok1 then
+            RestoreHiddenStore(hideMap[cat])
+        end
+        return ok1
+    end
+
+    local function TryOnItem3D(itemName, dyeHex, displayName, secItem)
+        KeepCap()
+        local _, mainData = GetCachedItemInfo(itemName)
+        local cat = DetectItemCategory(itemName, mainData)
+        local entry = {
+            ItemName = itemName,
+            Dye = dyeHex,
+            DisplayName = displayName,
+            SecItem = secItem,
+            Category = cat,
+        }
+        LastTriedItem = entry
+        ActiveTriedByCat[cat] = entry
+
+        if TryOnInfoLbl then
+            local dyeStr = (type(dyeHex) == "string" and #dyeHex > 0) and ("  •  " .. GetDyeTag(dyeHex)) or ""
+            TryOnInfoLbl.Text = "3D Try-On: " .. tostring(displayName) .. dyeStr
+        end
+        if TryOnDyeDot then
+            if type(dyeHex) == "string" and #CleanHex(dyeHex) == 6 then
+                TryOnDyeDot.Visible = true
+                TryOnDyeDot.BackgroundColor3 = HexToColor3(dyeHex)
+            else
+                TryOnDyeDot.Visible = false
+            end
+        end
+
+        if ViewMode == "ITEM" then
+            ShowItemOnlyIn3D(itemName, dyeHex)
+        else
+            if ItemInspectModel then ItemInspectModel:Destroy(); ItemInspectModel = nil end
+            if not RigModel then Rebuild3DAvatar() end
+            if RigModel then
+                RigModel.Parent = VPWorld
+                local okEquip = EquipTryOnCategoryOnRig(RigModel, cat, entry, EquippedViewportByCat, HiddenViewportByCat)
+                if not okEquip then
+                    ShowItemOnlyIn3D(itemName, dyeHex)
+                end
+            end
+        end
+
+        -- Apply cleanly to Real Character (hides original clothes/weapon first -> zero overlap!)
+        if LiveWearOnChar and LP.Character then
+            EquipTryOnCategoryOnRig(LP.Character, cat, entry, EquippedLiveByCat, HiddenLiveByCat)
+        end
+
+        if TabPage and StudioCard and StudioCard.Parent then
+            pcall(function()
+                local y = math.max(0, StudioCard.AbsolutePosition.Y - TabPage.AbsolutePosition.Y + TabPage.CanvasPosition.Y - 12)
+                TabPage.CanvasPosition = Vector2.new(0, y)
+            end)
+        end
+    end
+
+    local charAddedConn = LP.CharacterAdded:Connect(function()
+        for cat in pairs(EquippedLiveByCat) do
+            table.clear(EquippedLiveByCat[cat])
+            HiddenLiveByCat[cat] = {}
+        end
+        task.delay(1.2, function()
+            if StudioCard and StudioCard.Parent then
+                Rebuild3DAvatar()
+            end
+        end)
+    end)
+
+    if TabPage then
+        StudioCard = Instance.new("Frame")
+        StudioCard.Name = "BP_3DStudioCard"
+        StudioCard.Size = UDim2.new(1, 0, 0, 218)
+        StudioCard.BackgroundColor3 = Color3.fromRGB(16, 20, 32)
+        StudioCard.BackgroundTransparency = 0.16
+        StudioCard.ClipsDescendants = true
+        StudioCard.ZIndex = 7
+        StudioCard.Parent = TabPage
+        AddCorner(StudioCard, 10)
+        AddStroke(StudioCard, Color3.fromRGB(0, 224, 255), 1.2, 0.30)
+
+        local bgGrad = Instance.new("UIGradient")
+        bgGrad.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(30, 36, 58)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(12, 14, 22))
+        })
+        bgGrad.Rotation = 135
+        bgGrad.Parent = StudioCard
+
+        VP = Instance.new("ViewportFrame")
+        VP.Size = UDim2.new(1, 0, 1, -30)
+        VP.Position = UDim2.new(0, 0, 0, 0)
+        VP.BackgroundTransparency = 1
+        VP.Ambient = Color3.fromRGB(175, 185, 210)
+        VP.LightColor = Color3.fromRGB(255, 250, 245)
+        VP.LightDirection = Vector3.new(-1, -1.4, -1)
+        VP.ZIndex = 8
+        VP.Parent = StudioCard
+
+        VPWorld = Instance.new("WorldModel")
+        VPWorld.Parent = VP
+
+        VPCam = Instance.new("Camera")
+        VPCam.FieldOfView = 42
+        VPCam.Parent = VP
+        VP.CurrentCamera = VPCam
+
+        local TopBar3D = Instance.new("Frame")
+        TopBar3D.Size = UDim2.new(1, -12, 0, 22)
+        TopBar3D.Position = UDim2.new(0, 6, 0, 6)
+        TopBar3D.BackgroundColor3 = Color3.fromRGB(10, 13, 22)
+        TopBar3D.BackgroundTransparency = 0.35
+        TopBar3D.ZIndex = 9
+        TopBar3D.Parent = StudioCard
+        AddCorner(TopBar3D, 6)
+
+        TryOnDyeDot = Instance.new("Frame")
+        TryOnDyeDot.Size = UDim2.new(0, 12, 0, 12)
+        TryOnDyeDot.Position = UDim2.new(0, 6, 0.5, -6)
+        TryOnDyeDot.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+        TryOnDyeDot.Visible = false
+        TryOnDyeDot.ZIndex = 10
+        TryOnDyeDot.Parent = TopBar3D
+        AddCorner(TryOnDyeDot, 6)
+        AddStroke(TryOnDyeDot, Color3.fromRGB(255, 255, 255), 1, 0.4)
+
+        TryOnInfoLbl = Instance.new("TextLabel")
+        TryOnInfoLbl.Size = UDim2.new(1, -28, 1, 0)
+        TryOnInfoLbl.Position = UDim2.new(0, 22, 0, 0)
+        TryOnInfoLbl.BackgroundTransparency = 1
+        TryOnInfoLbl.Font = Enum.Font.GothamBold
+        TryOnInfoLbl.TextSize = 10
+        TryOnInfoLbl.TextColor3 = Color3.fromRGB(235, 244, 255)
+        TryOnInfoLbl.TextXAlignment = Enum.TextXAlignment.Left
+        TryOnInfoLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        TryOnInfoLbl.Text = "3D Studio Ready — Niche kisi bhi item par 'Try 3D' dabao"
+        TryOnInfoLbl.ZIndex = 10
+        TryOnInfoLbl.Parent = TopBar3D
+
+        local SpinHit = Instance.new("TextButton")
+        SpinHit.Size = UDim2.new(1, 0, 1, -30)
+        SpinHit.BackgroundTransparency = 1
+        SpinHit.Text = ""
+        SpinHit.AutoButtonColor = false
+        SpinHit.ZIndex = 9
+        SpinHit.Parent = StudioCard
+
+        local spinning, spinIn, lastPos = false, nil, nil
+        SpinHit.InputBegan:Connect(function(inp)
+            if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+                spinning = true; spinIn = inp; lastPos = inp.Position
+                AutoSpin = false
+                TabPage.ScrollingEnabled = false
+            end
+        end)
+
+        local c1 = UIS.InputChanged:Connect(function(inp)
+            if spinning and (inp == spinIn or inp.UserInputType == Enum.UserInputType.MouseMovement) then
+                local d = inp.Position - lastPos
+                lastPos = inp.Position
+                TargetYaw -= d.X * 0.014
+                TargetPitch = math.clamp(TargetPitch + d.Y * 0.008, math.rad(-35), math.rad(45))
+            end
+        end)
+
+        local c2 = UIS.InputEnded:Connect(function(inp)
+            if spinning and (inp == spinIn or inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch) then
+                spinning = false; spinIn = nil
+                TabPage.ScrollingEnabled = true
+            end
+        end)
+
+        local CtrlBar = Instance.new("Frame")
+        CtrlBar.Size = UDim2.new(1, -10, 0, 24)
+        CtrlBar.Position = UDim2.new(0, 5, 1, -27)
+        CtrlBar.BackgroundTransparency = 1
+        CtrlBar.ZIndex = 10
+        CtrlBar.Parent = StudioCard
+
+        local cLay = Instance.new("UIListLayout")
+        cLay.FillDirection = Enum.FillDirection.Horizontal
+        cLay.Padding = UDim.new(0, 5)
+        cLay.Parent = CtrlBar
+
+        local function MakeMiniCtrl(txt, wScale, col, cb)
+            local b = Instance.new("TextButton")
+            b.Size = UDim2.new(wScale, -4, 1, 0)
+            b.BackgroundColor3 = col or Color3.fromRGB(28, 34, 52)
+            b.Font = Enum.Font.GothamBold
+            b.TextSize = 9
+            b.TextColor3 = Color3.fromRGB(235, 242, 255)
+            b.Text = txt
+            b.AutoButtonColor = false
+            b.ZIndex = 11
+            b.Parent = CtrlBar
+            AddCorner(b, 6)
+            AddStroke(b, Color3.fromRGB(65, 78, 110), 1, 0.45)
+            b.Activated:Connect(function() cb(b) end)
+            return b
+        end
+
+        MakeMiniCtrl("Spin: ON", 0.22, Color3.fromRGB(28, 52, 74), function(b)
+            AutoSpin = not AutoSpin
+            b.Text = AutoSpin and "Spin: ON" or "Spin: OFF"
+        end)
+
+        MakeMiniCtrl("Mode: Avatar", 0.26, Color3.fromRGB(36, 30, 68), function(b)
+            ViewMode = (ViewMode == "AVATAR") and "ITEM" or "AVATAR"
+            b.Text = (ViewMode == "AVATAR") and "Mode: Avatar" or "Mode: Item"
+            if LastTriedItem then
+                task.spawn(TryOnItem3D, LastTriedItem.ItemName, LastTriedItem.Dye, LastTriedItem.DisplayName, LastTriedItem.SecItem)
+            elseif ViewMode == "AVATAR" then
+                Rebuild3DAvatar()
+            end
+        end)
+
+        MakeMiniCtrl("Zoom -", 0.16, nil, function()
+            TargetDist = math.clamp(TargetDist + 1.1, 2.2, 12)
+        end)
+
+        MakeMiniCtrl("Zoom +", 0.16, nil, function()
+            TargetDist = math.clamp(TargetDist - 1.1, 2.2, 12)
+        end)
+
+        MakeMiniCtrl("Reset", 0.20, Color3.fromRGB(68, 28, 38), function()
+            LastTriedItem = nil
+            table.clear(ActiveTriedByCat)
+            ViewMode = "AVATAR"
+            ClearAllLiveTryOn()
+            ClearAllViewportTryOn()
+            Rebuild3DAvatar()
+            TryOnDyeDot.Visible = false
+            TryOnInfoLbl.Text = "3D Avatar Reset — Original Clothes Restored"
+        end)
+
+        RenderConn = RunService.RenderStepped:Connect(function(dt)
+            if not (StudioCard and StudioCard.Parent) then
+                RenderConn:Disconnect(); c1:Disconnect(); c2:Disconnect(); charAddedConn:Disconnect()
+                ClearAllLiveTryOn()
+                return
+            end
+            if not TabPage.Visible then return end
+            dt = math.min(dt, 0.05)
+
+            if AutoSpin then TargetYaw += dt * 0.75 end
+
+            local alpha = 1 - math.exp(-dt * 14)
+            CamYaw += (TargetYaw - CamYaw) * alpha
+            CamPitch += (TargetPitch - CamPitch) * alpha
+            CamDist += (TargetDist - CamDist) * alpha
+
+            local offset = Vector3.new(
+                math.sin(CamYaw) * math.cos(CamPitch) * CamDist,
+                math.sin(CamPitch) * CamDist,
+                math.cos(CamYaw) * math.cos(CamPitch) * CamDist
+            )
+            VPCam.CFrame = CFrame.lookAt(FocusCenter + offset, FocusCenter)
+        end)
+
+        task.defer(Rebuild3DAvatar)
+    end
+
+    BPTab:CreateToggle({
+        Name = "Also Wear on My Real Character (Visual Only)",
+        CurrentValue = false,
+        Callback = function(Val)
+            LiveWearOnChar = (Val == true)
+            if not LiveWearOnChar then
+                ClearAllLiveTryOn()
+            elseif LP.Character then
+                for cat, entry in pairs(ActiveTriedByCat) do
+                    task.spawn(EquipTryOnCategoryOnRig, LP.Character, cat, entry, EquippedLiveByCat, HiddenLiveByCat)
+                end
+            end
+        end
+    })
+
+    -- ==========================================
+    -- REWARDS CONTAINER + FAST NON-BLOCKING ICON LOADER
+    -- ==========================================
+    BPTab:CreateSection("Rewards List (Real Pic + Dye + Try 3D)")
+
+    local RewardsContainer = nil
+    local function ResizeRewardsContainer(cardCount, cardH)
+        KeepCap()
+        if not RewardsContainer then return end
+        local h = (cardCount > 0) and (cardCount * cardH + (cardCount - 1) * 6 + 6) or 46
+        RewardsContainer.Size = UDim2.new(1, 0, 0, h)
+    end
+
+    if TabPage then
+        RewardsContainer = Instance.new("Frame")
+        RewardsContainer.Name = "BP_RewardsContainer"
+        RewardsContainer.Size = UDim2.new(1, 0, 0, 60)
+        RewardsContainer.BackgroundTransparency = 1
+        RewardsContainer.ZIndex = 7
+        RewardsContainer.Parent = TabPage
+
+        local rLay = Instance.new("UIListLayout")
+        rLay.SortOrder = Enum.SortOrder.LayoutOrder
+        rLay.Padding = UDim.new(0, 6)
+        rLay.Parent = RewardsContainer
+    end
+
+    local function ClearRewardsList()
+        KeepCap()
+        if not (RewardsContainer and RewardsContainer.Parent) then return end
+        for _, c in ipairs(RewardsContainer:GetChildren()) do
+            if c:IsA("GuiObject") then c:Destroy() end
+        end
+    end
+
+    local function SpawnFastIconQueue(queue, myToken)
+        if #queue == 0 then return end
+        task.spawn(function()
+            local batchSize = 6
+            for i = 1, #queue, batchSize do
+                if RenderToken ~= myToken then return end
+                local lastIdx = math.min(i + batchSize - 1, #queue)
+                for j = i, lastIdx do
+                    if RenderToken ~= myToken then return end
+                    local job = queue[j]
+                    if job.Holder and job.Holder.Parent then
+                        CreateRealItemIcon(job.ItemName, job.Dye, job.Holder)
+                    end
+                end
+                RunService.Heartbeat:Wait()
+            end
+        end)
+    end
+
+    local function BuildRewardCard(tierIdx, trackName, reward, orderIdx, claimTag, iconQueue)
+        KeepCap()
+        if not RewardsContainer then return end
+        local isPrem = (trackName == "Premium")
+        local hasDye = (type(reward.Dye) == "string" and #reward.Dye > 0)
+        local dyeCol = hasDye and HexToColor3(reward.Dye) or nil
+        local isPureBlk = hasDye and (CleanHex(reward.Dye) == "000000")
+        local borderCol = hasDye
+            and (isPureBlk and Color3.fromRGB(210, 220, 240) or dyeCol)
+            or (isPrem and Color3.fromRGB(215, 165, 45) or Color3.fromRGB(52, 62, 90))
+
+        local displayName, _, secItem = GetCachedItemInfo(reward.ItemName)
+
+        local Card = Instance.new("Frame")
+        Card.Size = UDim2.new(1, 0, 0, 62)
+        Card.LayoutOrder = orderIdx
+        Card.BackgroundColor3 = Color3.fromRGB(20, 24, 35)
+        Card.BackgroundTransparency = 0.22
+        Card.ZIndex = 7
+        Card.Parent = RewardsContainer
+        AddCorner(Card, 9)
+        AddStroke(Card, borderCol, hasDye and 1.3 or 1, hasDye and 0.18 or 0.40)
+
+        local Icon1 = Instance.new("Frame")
+        Icon1.Size = UDim2.new(0, 48, 0, 48)
+        Icon1.Position = UDim2.new(0, 6, 0.5, -24)
+        Icon1.BackgroundColor3 = Color3.fromRGB(13, 16, 25)
+        Icon1.ClipsDescendants = true
+        Icon1.ZIndex = 8
+        Icon1.Parent = Card
+        AddCorner(Icon1, 8)
+        AddStroke(Icon1, borderCol, 1, 0.35)
+        table.insert(iconQueue, { ItemName = reward.ItemName, Dye = reward.Dye, Holder = Icon1 })
+
+        local textLeft = 60
+        if secItem then
+            local Icon2 = Instance.new("Frame")
+            Icon2.Size = UDim2.new(0, 40, 0, 40)
+            Icon2.Position = UDim2.new(0, 58, 0.5, -20)
+            Icon2.BackgroundColor3 = Color3.fromRGB(13, 16, 25)
+            Icon2.ClipsDescendants = true
+            Icon2.ZIndex = 8
+            Icon2.Parent = Card
+            AddCorner(Icon2, 7)
+            table.insert(iconQueue, { ItemName = secItem, Dye = reward.Dye, Holder = Icon2 })
+            textLeft = 104
+        end
+
+        local Badge = Instance.new("TextLabel")
+        Badge.Size = UDim2.new(0, 74, 0, 15)
+        Badge.Position = UDim2.new(0, textLeft, 0, 7)
+        Badge.BackgroundColor3 = isPrem and Color3.fromRGB(245, 185, 40) or Color3.fromRGB(45, 155, 215)
+        Badge.BackgroundTransparency = 0.78
+        Badge.Font = Enum.Font.GothamBlack
+        Badge.TextSize = 8
+        Badge.TextColor3 = isPrem and Color3.fromRGB(255, 215, 85) or Color3.fromRGB(105, 220, 255)
+        Badge.Text = string.format("T%d • %s", tierIdx, isPrem and "PREM" or "FREE")
+        Badge.ZIndex = 8
+        Badge.Parent = Card
+        AddCorner(Badge, 5)
+
+        local pillX = textLeft + 78
+        if reward.Count and tonumber(reward.Count) and tonumber(reward.Count) > 1 then
+            local Cnt = Instance.new("TextLabel")
+            Cnt.Size = UDim2.new(0, 32, 0, 15)
+            Cnt.Position = UDim2.new(0, pillX, 0, 7)
+            Cnt.BackgroundColor3 = Color3.fromRGB(34, 42, 62)
+            Cnt.Font = Enum.Font.GothamBold
+            Cnt.TextSize = 8
+            Cnt.TextColor3 = Color3.fromRGB(235, 242, 255)
+            Cnt.Text = "x" .. tostring(reward.Count)
+            Cnt.ZIndex = 8
+            Cnt.Parent = Card
+            AddCorner(Cnt, 5)
+            pillX += 36
+        end
+
+        if claimTag then
+            local CLbl = Instance.new("TextLabel")
+            CLbl.Size = UDim2.new(0, 48, 0, 15)
+            CLbl.Position = UDim2.new(0, pillX, 0, 7)
+            CLbl.BackgroundColor3 = (claimTag == "CLAIMED") and Color3.fromRGB(35, 78, 52) or Color3.fromRGB(40, 50, 72)
+            CLbl.Font = Enum.Font.GothamBlack
+            CLbl.TextSize = 8
+            CLbl.TextColor3 = (claimTag == "CLAIMED") and Color3.fromRGB(125, 255, 175) or Color3.fromRGB(165, 225, 255)
+            CLbl.Text = claimTag
+            CLbl.ZIndex = 8
+            CLbl.Parent = Card
+            AddCorner(CLbl, 5)
+        end
+
+        local rightPad = hasDye and 128 or 60
+
+        local NameLbl = Instance.new("TextLabel")
+        NameLbl.Size = UDim2.new(1, -(textLeft + rightPad), 0, 17)
+        NameLbl.Position = UDim2.new(0, textLeft, 0, 25)
+        NameLbl.BackgroundTransparency = 1
+        NameLbl.Font = Enum.Font.GothamBold
+        NameLbl.TextSize = 11
+        NameLbl.TextColor3 = Color3.fromRGB(242, 246, 255)
+        NameLbl.TextXAlignment = Enum.TextXAlignment.Left
+        NameLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        NameLbl.Text = displayName
+        NameLbl.ZIndex = 8
+        NameLbl.Parent = Card
+
+        local SubLbl = Instance.new("TextLabel")
+        SubLbl.Size = UDim2.new(1, -(textLeft + rightPad), 0, 13)
+        SubLbl.Position = UDim2.new(0, textLeft, 0, 43)
+        SubLbl.BackgroundTransparency = 1
+        SubLbl.Font = Enum.Font.GothamMedium
+        SubLbl.TextSize = 9
+        SubLbl.TextColor3 = Color3.fromRGB(145, 158, 186)
+        SubLbl.TextXAlignment = Enum.TextXAlignment.Left
+        SubLbl.TextTruncate = Enum.TextTruncate.AtEnd
+        SubLbl.Text = secItem and ("Full Set: +" .. tostring(secItem)) or tostring(reward.ItemName)
+        SubLbl.ZIndex = 8
+        SubLbl.Parent = Card
+
+        if hasDye and dyeCol then
+            local DyeBox = Instance.new("Frame")
+            DyeBox.Size = UDim2.new(0, 66, 0, 44)
+            DyeBox.Position = UDim2.new(1, -124, 0.5, -22)
+            DyeBox.BackgroundColor3 = Color3.fromRGB(14, 17, 26)
+            DyeBox.ZIndex = 8
+            DyeBox.Parent = Card
+            AddCorner(DyeBox, 7)
+            AddStroke(DyeBox, borderCol, 1, 0.25)
+
+            local Sw = Instance.new("Frame")
+            Sw.Size = UDim2.new(1, -8, 0, 18)
+            Sw.Position = UDim2.new(0, 4, 0, 4)
+            Sw.BackgroundColor3 = dyeCol
+            Sw.BorderSizePixel = 0
+            Sw.ZIndex = 9
+            Sw.Parent = DyeBox
+            AddCorner(Sw, 4)
+            AddStroke(Sw, Color3.fromRGB(255, 255, 255), 1, 0.5)
+
+            local HexL = Instance.new("TextLabel")
+            HexL.Size = UDim2.new(1, -4, 0, 16)
+            HexL.Position = UDim2.new(0, 2, 0, 25)
+            HexL.BackgroundTransparency = 1
+            HexL.Font = Enum.Font.GothamBlack
+            HexL.TextSize = 8
+            HexL.TextColor3 = GetReadableColor(reward.Dye, dyeCol)
+            HexL.Text = GetDyeTag(reward.Dye)
+            HexL.ZIndex = 9
+            HexL.Parent = DyeBox
+        end
+
+        local TryBtn = Instance.new("TextButton")
+        TryBtn.Size = UDim2.new(0, 48, 0, 30)
+        TryBtn.Position = UDim2.new(1, -54, 0.5, -15)
+        TryBtn.BackgroundColor3 = Color3.fromRGB(122, 95, 255)
+        TryBtn.Font = Enum.Font.GothamBlack
+        TryBtn.TextSize = 9
+        TryBtn.TextColor3 = Color3.fromRGB(255, 255, 255)
+        TryBtn.Text = "Try 3D"
+        TryBtn.AutoButtonColor = false
+        TryBtn.ZIndex = 9
+        TryBtn.Parent = Card
+        AddCorner(TryBtn, 7)
+
+        TryBtn.Activated:Connect(function()
+            task.spawn(TryOnItem3D, reward.ItemName, reward.Dye, displayName, secItem)
+        end)
+    end
+
+    local function BuildWBCard(match, orderIdx, iconQueue)
+        KeepCap()
+        if not RewardsContainer then return end
+        local isWhite = (match.Kind == "WHITE")
+        local displayName, _, secItem = GetCachedItemInfo(match.Reward.ItemName)
+
+        local Card = Instance.new("Frame")
+        Card.Size = UDim2.new(1, 0, 0, 62)
+        Card.LayoutOrder = orderIdx
+        Card.BackgroundColor3 = isWhite and Color3.fromRGB(26, 30, 44) or Color3.fromRGB(16, 18, 28)
+        Card.BackgroundTransparency = 0.16
+        Card.ZIndex = 7
+        Card.Parent = RewardsContainer
+        AddCorner(Card, 9)
+        AddStroke(Card, isWhite and Color3.fromRGB(255, 255, 255) or Color3.fromRGB(160, 175, 205), 1.3, 0.2)
+
+        local Icon1 = Instance.new("Frame")
+        Icon1.Size = UDim2.new(0, 48, 0, 48)
+        Icon1.Position = UDim2.new(0, 6, 0.5, -24)
+        Icon1.BackgroundColor3 = Color3.fromRGB(10, 12, 20)
+        Icon1.ClipsDescendants = true
+        Icon1.ZIndex = 8
+        Icon1.Parent = Card
+        AddCorner(Icon1, 8)
+        table.insert(iconQueue, { ItemName = match.Reward.ItemName, Dye = match.Reward.Dye, Holder = Icon1 })
+
+        local Tag = Instance.new("TextLabel")
+        Tag.Size = UDim2.new(0, 68, 0, 15)
+        Tag.Position = UDim2.new(0, 60, 0, 7)
+        Tag.BackgroundColor3 = isWhite and Color3.fromRGB(248, 250, 255) or Color3.fromRGB(8, 10, 14)
+        Tag.Font = Enum.Font.GothamBlack
+        Tag.TextSize = 8
+        Tag.TextColor3 = isWhite and Color3.fromRGB(12, 16, 24) or Color3.fromRGB(240, 244, 255)
+        Tag.Text = isWhite and "PURE WHITE" or "PURE BLACK"
+        Tag.ZIndex = 8
+        Tag.Parent = Card
+        AddCorner(Tag, 5)
+        AddStroke(Tag, Color3.fromRGB(200, 210, 230), 1, 0.35)
+
+        local RPill = Instance.new("TextLabel")
+        RPill.Size = UDim2.new(0, 108, 0, 15)
+        RPill.Position = UDim2.new(0, 132, 0, 7)
+        RPill.BackgroundColor3 = Color3.fromRGB(245, 185, 40)
+        RPill.BackgroundTransparency = 0.78
+        RPill.Font = Enum.Font.GothamBold
+        RPill.TextSize = 8
+        RPill.TextColor3 = Color3.fromRGB(255, 215, 85)
+        RPill.Text = string.format("Reset #%d (+%d) T%d", match.TargetReset, match.Offset, match.Tier)
+        RPill.ZIndex = 8
+        RPill.Parent = Card
+        AddCorner(RPill, 5)
+
+        local NameL = Instance.new("TextLabel")
+        NameL.Size = UDim2.new(1, -172, 0, 17)
+        NameL.Position = UDim2.new(0, 60, 0, 25)
+        NameL.BackgroundTransparency = 1
+        NameL.Font = Enum.Font.GothamBold
+        NameL.TextSize = 11
+        NameL.TextColor3 = Color3.fromRGB(245, 248, 255)
+        NameL.TextXAlignment = Enum.TextXAlignment.Left
+        NameL.TextTruncate = Enum.TextTruncate.AtEnd
+        NameL.Text = displayName
+        NameL.ZIndex = 8
+        NameL.Parent = Card
+
+        local CostL = Instance.new("TextLabel")
+        CostL.Size = UDim2.new(1, -172, 0, 13)
+        CostL.Position = UDim2.new(0, 60, 0, 43)
+        CostL.BackgroundTransparency = 1
+        CostL.Font = Enum.Font.GothamMedium
+        CostL.TextSize = 9
+        CostL.TextColor3 = Color3.fromRGB(160, 178, 210)
+        CostL.TextXAlignment = Enum.TextXAlignment.Left
+        CostL.TextTruncate = Enum.TextTruncate.AtEnd
+        CostL.Text = string.format("%s • Cost: %s Crystals", match.Track, FormatNum(match.TotalCost))
+        CostL.ZIndex = 8
+        CostL.Parent = Card
+
+        local TryB = Instance.new("TextButton")
+        TryB.Size = UDim2.new(0, 46, 0, 28)
+        TryB.Position = UDim2.new(1, -104, 0.5, -14)
+        TryB.BackgroundColor3 = Color3.fromRGB(122, 95, 255)
+        TryB.Font = Enum.Font.GothamBlack
+        TryB.TextSize = 9
+        TryB.TextColor3 = Color3.fromRGB(255, 255, 255)
+        TryB.Text = "Try 3D"
+        TryB.AutoButtonColor = false
+        TryB.ZIndex = 9
+        TryB.Parent = Card
+        AddCorner(TryB, 6)
+        TryB.Activated:Connect(function()
+            task.spawn(TryOnItem3D, match.Reward.ItemName, match.Reward.Dye, displayName, secItem)
+        end)
+
+        local ViewB = Instance.new("TextButton")
+        ViewB.Size = UDim2.new(0, 48, 0, 28)
+        ViewB.Position = UDim2.new(1, -54, 0.5, -14)
+        ViewB.BackgroundColor3 = Color3.fromRGB(0, 185, 225)
+        ViewB.Font = Enum.Font.GothamBlack
+        ViewB.TextSize = 9
+        ViewB.TextColor3 = Color3.fromRGB(10, 14, 22)
+        ViewB.Text = "View"
+        ViewB.AutoButtonColor = false
+        ViewB.ZIndex = 9
+        ViewB.Parent = Card
+        AddCorner(ViewB, 6)
+        ViewB.Activated:Connect(function()
+            CancelScan = true
+            PreviewOffset = match.Offset
+            UpdateArrowBarUI()
+            task.spawn(RefreshPreview, false)
+        end)
+    end
+
+    -- ==========================================
+    -- FAST REFRESH PREVIEW + BACKGROUND PRE-FETCH
+    -- ==========================================
+    RefreshPreview = function(forceRefresh)
+        RenderToken += 1
+        local myToken = RenderToken
+        CancelScan = true
+        IsScanning = false
+
+        local okRun, errRun = pcall(function()
+            local t0 = os.clock()
+            while not ModulesReady and (os.clock() - t0 < 5) do
+                RunService.Heartbeat:Wait()
+            end
+            if RenderToken ~= myToken then return end
+
+            local bundle = FetchPassBundle(CurrentEventName, PreviewOffset, forceRefresh == true)
+            if RenderToken ~= myToken then return end
+
+            if bundle and #bundle.Events > 0 and (#ActiveEvents == 0 or forceRefresh) then
+                ActiveEvents = bundle.Events
+                CurrentEventName = CurrentEventName or ActiveEvents[1]
+                KeepCap()
+                pcall(function() EventDropRef:Refresh(ActiveEvents, {CurrentEventName}) end)
+            end
+
+            ClearRewardsList()
+
+            local info = bundle and bundle.Info
+            if not info then
+                StatusLbl:Set("No Active Battlepass Found")
+                CostLbl:Set("Wait for an active Weekly/Seasonal Battlepass")
+                ResizeRewardsContainer(0, 62)
+                return
+            end
+
+            CurrentEventName = info.EventName
+            CurrentResetNum = info.CurReset
+            UpdateArrowBarUI()
+
+            local targetReset = math.max(0, info.CurReset + PreviewOffset)
+            local totalCost = math.max(0, PreviewOffset) * info.ResetCost
+
+            KeepCap()
+            local premTxt = info.HasPremium and "PREMIUM: ON" or ("PREMIUM: OFF (" .. FormatNum(info.PremiumCost) .. ")")
+            local crysTxt = (info.MyCrystals ~= nil) and ("Crystals: " .. FormatNum(info.MyCrystals)) or "Crystals: N/A"
+            StatusLbl:Set(string.format("%s | %s | T%d/%d | %s", info.Title, premTxt, info.CurTier, info.MaxTiers, crysTxt))
+
+            if PreviewOffset <= 0 then
+                CostLbl:Set(string.format("Viewing Current (#%d) | 0 Crystals | %s/Reset", info.CurReset, FormatNum(info.ResetCost)))
+            else
+                local afford = ""
+                if info.MyCrystals ~= nil then
+                    afford = (info.MyCrystals >= totalCost)
+                        and (" | Left: " .. FormatNum(info.MyCrystals - totalCost))
+                        or (" | Need +" .. FormatNum(totalCost - info.MyCrystals))
+                end
+                CostLbl:Set(string.format("Reach #%d (+%d): %s Crystals%s", targetReset, PreviewOffset, FormatNum(totalCost), afford))
+            end
+
+            ExtraLbl:Set(string.format(
+                "%s | Claimed F:%d P:%d | Reset Ready: %s | Seed: %d",
+                info.IsSeasonal and "Seasonal" or "Weekly",
+                info.ClaimedFree, info.ClaimedPrem,
+                info.CanResetNow and "YES" or "NO",
+                info.Seed
+            ))
+
+            local rewards = bundle.Rewards
+            if type(rewards) ~= "table" then
+                CostLbl:Set("Rewards fetch failed for Reset #" .. tostring(targetReset))
+                ResizeRewardsContainer(0, 62)
+                return
+            end
+
+            local premList = rewards.Premium or {}
+            local freeList = rewards.Free or {}
+            local maxTier = math.max(#premList, #freeList)
+
+            local function getClaimTag(t, isP)
+                if PreviewOffset ~= 0 then return nil end
+                local claimed = isP and info.ClaimedMap.Premium[t] or info.ClaimedMap.Free[t]
+                if claimed then return "CLAIMED" end
+                if isP and not info.HasPremium then return "LOCKED" end
+                return (info.CurTier >= t) and "READY" or "LOCKED"
+            end
+
+            local iconQueue = {}
+            local count = 0
+            for t = 1, maxTier do
+                local pItem, fItem = premList[t], freeList[t]
+                if pItem and (ActiveFilter == "All" or ActiveFilter == "Premium" or (ActiveFilter == "Dyed" and type(pItem.Dye) == "string" and #pItem.Dye > 0)) then
+                    count += 1
+                    BuildRewardCard(t, "Premium", pItem, count, getClaimTag(t, true), iconQueue)
+                end
+                if fItem and (ActiveFilter == "All" or ActiveFilter == "Free" or (ActiveFilter == "Dyed" and type(fItem.Dye) == "string" and #fItem.Dye > 0)) then
+                    count += 1
+                    BuildRewardCard(t, "Free", fItem, count, getClaimTag(t, false), iconQueue)
+                end
+            end
+
+            ResizeRewardsContainer(count, 62)
+            SpawnFastIconQueue(iconQueue, myToken)
+
+            -- Silently pre-cache next reset (+1) in background so Next ▶ feels instant!
+            local nextReset = targetReset + 1
+            local nextKey = string.format("%s:%d:%d", info.EventName, info.Seed, nextReset)
+            if PreviewOffset < MaxScanAhead and not RewardsCache[nextKey] then
+                task.delay(0.15, function()
+                    if RenderToken ~= myToken then return end
+                    RunGame(function()
+                        if BPSys then
+                            local nr = BPSys:GetRewards(info.EventName, info.Seed, nextReset)
+                            if type(nr) == "table" then RewardsCache[nextKey] = nr end
+                        end
+                    end)
+                end)
+            end
+        end)
+
+        if not okRun then
+            KeepCap()
+            warn("[BP Preview Error]:", errRun)
+            pcall(function() StatusLbl:Set("BP Error: " .. tostring(errRun)) end)
+        end
+    end
+
+    RunWhiteBlackScanner = function()
+        if IsScanning then CancelScan = true return end
+        if not CurrentEventName then return end
+
+        RenderToken += 1
+        local myToken = RenderToken
+        IsScanning = true
+        CancelScan = false
+
+        pcall(function()
+            ClearRewardsList()
+            local bundle = FetchPassBundle(CurrentEventName, PreviewOffset, false)
+            local info = bundle and bundle.Info
+            if not info then return end
+
+            local found = 0
+            local iconQueue = {}
+
+            for off = 1, MaxScanAhead do
+                if CancelScan or RenderToken ~= myToken then break end
+                local targetReset = info.CurReset + off
+                KeepCap()
+                CostLbl:Set(string.format("Scanning W/B: +%d/%d | Found: %d", off, MaxScanAhead, found))
+
+                local cacheKey = string.format("%s:%d:%d", info.EventName, info.Seed, targetReset)
+                local rewards = RewardsCache[cacheKey]
+                if not rewards then
+                    local okR, r = RunGame(function()
+                        return BPSys and BPSys:GetRewards(info.EventName, info.Seed, targetReset)
+                    end)
+                    if okR and type(r) == "table" then
+                        rewards = r
+                        RewardsCache[cacheKey] = r
+                    end
+                end
+
+                if rewards then
+                    local pL, fL = rewards.Premium or {}, rewards.Free or {}
+                    local mT = math.max(#pL, #fL)
+                    for t = 1, mT do
+                        for _, pair in ipairs({{"Premium", pL[t]}, {"Free", fL[t]}}) do
+                            local trk, item = pair[1], pair[2]
+                            if item and type(item.Dye) == "string" then
+                                local kind = IsPureWhiteOrBlack(item.Dye)
+                                if kind then
+                                    found += 1
+                                    local singleQ = {}
+                                    BuildWBCard({
+                                        Kind = kind, Track = trk, Tier = t,
+                                        Offset = off, TargetReset = targetReset,
+                                        TotalCost = off * info.ResetCost, Reward = item
+                                    }, found, singleQ)
+                                    ResizeRewardsContainer(found, 62)
+                                    SpawnFastIconQueue(singleQ, myToken)
+                                end
+                            end
+                        end
+                    end
+                end
+                RunService.Heartbeat:Wait()
+            end
+
+            KeepCap()
+            CostLbl:Set(string.format("W/B Scan Done (+1 to +%d) | Found: %d Matches", MaxScanAhead, found))
+            ResizeRewardsContainer(found, 62)
+        end)
+
+        IsScanning = false
+    end
+
+    -- Auto-load on startup
+    task.spawn(RefreshPreview, false)
+end
 
 local TargetTab = Window:CreateTab("Daily Quests")
 -- local TargetTab = UtilityTab
