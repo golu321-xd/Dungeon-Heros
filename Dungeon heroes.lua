@@ -1174,7 +1174,7 @@ do
     local CurrentResetNum = 0
     local PreviewOffset = 1
     local ActiveFilter = "All"
-    local MaxScanAhead = 25
+    local MaxScanAhead = 100
     local RenderToken = 0
     local IsScanning = false
     local CancelScan = false
