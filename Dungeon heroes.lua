@@ -4892,26 +4892,33 @@ task.spawn(function()
                 local targets, spoofPos = GetValidTargets(pet, bestAtk.Range)
                 if #targets > 0 then
                     local remaining = BurstCount
+                    local safeChunk = 12 -- 1 frame me max 12 packets (queue jam nahi hoga)
                     while remaining > 0 and AuraEnabled do
-                        local batch = math.min(remaining, ChunkSize)
+                        if not pet.Parent or (tonumber(pet:GetAttribute("HP")) or 0) <= 0 then
+                            break
+                        end
+
+                        local batch = math.min(remaining, safeChunk)
                         for _ = 1, batch do
                             pcall(function()
                                 PetDamageRemote:FireServer(pet, bestAtk.AtkName, bestAtk.PartName, targets, spoofPos)
                             end)
                         end
+
                         remaining = remaining - batch
                         if remaining > 0 then
                             RunService.Heartbeat:Wait()
                         end
                     end
                 end
-                task.wait(TickDelay)
+                task.wait(math.max(0.04, BurstCount * 0.002))
             else
-                task.wait(0.15)
+                task.wait(0.10)
             end
         end
     end
 end)
+
 
 end
 
