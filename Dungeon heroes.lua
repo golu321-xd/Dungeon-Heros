@@ -12715,104 +12715,156 @@ do
 end
 
 -- ==========================================
--- DUNGEON HEROES | AUTO NEXT & CLAIM ALL
 -- ==========================================
-do
-    local Players = game:GetService("Players")
-    local GuiService = game:GetService("GuiService")
-    local VirtualInputManager = game:GetService("VirtualInputManager")
-    local LocalPlayer = Players.LocalPlayer
+-- NATIVE AUTO CLAIM ALL (NO CURSOR CLICK!)
+-- Directly fires game's real ChestOpen Lua callbacks
+-- ==========================================
+local Players = game:GetService("Players")
+local LP = Players.LocalPlayer
 
-    getgenv().AutoTapChestUI = false
+local AutoClaimEnabled = false
+local AutoClaimRunning = false
 
-    local function instantTapButton(btn)
-        if not btn or not btn.Visible then return end
+-- Fires the exact native Roblox Lua connection without moving/clicking cursor
+local function FireNativeSignal(btn)
+    if not (btn and btn:IsA("GuiButton")) then return false end
 
-        -- 1. SelectedObject + Return Key
-        pcall(function()
-            btn.Selectable = true
-            GuiService.SelectedObject = btn
-            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.Return, false, game)
-            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.Return, false, game)
-            GuiService.SelectedObject = nil
-        end)
-
-        -- 2. Signal Connections Fire
-        if getconnections then
-            local fakeTouchBegin = {UserInputType = Enum.UserInputType.Touch, UserInputState = Enum.UserInputState.Begin}
-            local fakeTouchEnd = {UserInputType = Enum.UserInputType.Touch, UserInputState = Enum.UserInputState.End}
-
-            local function fireSig(sig, a, b)
-                for _, conn in pairs(getconnections(sig)) do
-                    pcall(function() if conn.Fire then conn:Fire(a, b) end end)
-                    pcall(function() if conn.Function then task.spawn(conn.Function, a, b) end end)
-                end
-            end
-
-            fireSig(btn.Activated, fakeTouchBegin, 1)
-            fireSig(btn.MouseButton1Click)
-            fireSig(btn.MouseButton1Down, 0, 0)
-            fireSig(btn.MouseButton1Up, 0, 0)
-            if btn.TouchTap then fireSig(btn.TouchTap, {Vector2.zero}) end
-            fireSig(btn.InputBegan, fakeTouchBegin, false)
-            fireSig(btn.InputEnded, fakeTouchEnd, false)
+    local function triggerSignal(sig)
+        if type(firesignal) == "function" then
+            local ok = pcall(firesignal, sig)
+            if ok then return true end
         end
-
-        -- 3. Screen Coordinates Tap Fallback
-        pcall(function()
-            local inset = GuiService:GetGuiInset()
-            local pos = btn.AbsolutePosition
-            local size = btn.AbsoluteSize
-            local x = pos.X + (size.X / 2)
-            local y = pos.Y + (size.Y / 2) + inset.Y
-
-            VirtualInputManager:SendMouseButtonEvent(x, y, 0, true, game, 1)
-            VirtualInputManager:SendMouseButtonEvent(x, y, 0, false, game, 1)
-        end)
-    end
-
-    AutoGrindTab:CreateToggle({
-        Name = "Auto Next & Claim All",
-        CurrentValue = false,
-        Flag = "AutoTapChestUI",
-        Callback = function(Value)
-            getgenv().AutoTapChestUI = Value
-
-            if Value then
-                task.spawn(function()
-                    while getgenv().AutoTapChestUI do
+        if type(getconnections) == "function" then
+            local ok, conns = pcall(getconnections, sig)
+            if ok and type(conns) == "table" and #conns > 0 then
+                for _, conn in ipairs(conns) do
+                    if conn.Enabled ~= false then
                         pcall(function()
-                            local playerGui = LocalPlayer:FindFirstChild("PlayerGui")
-                            local chestOpen = playerGui and playerGui:FindFirstChild("ChestOpen")
-
-                            if chestOpen and chestOpen.Enabled then
-                                local overlay = chestOpen:FindFirstChild("Overlay")
-                                local actionButtons = overlay and overlay:FindFirstChild("ActionButtons")
-
-                                if actionButtons and overlay.Visible then
-                                    for _, child in ipairs(actionButtons:GetChildren()) do
-                                        if child.Name == "Button" and child:IsA("GuiObject") and child.Visible then
-                                            for _, desc in ipairs(child:GetDescendants()) do
-                                                if desc:IsA("TextLabel") or desc:IsA("TextButton") then
-                                                    local txt = desc.Text
-                                                    if txt == "Next" or txt == "Claim All" then
-                                                        instantTapButton(child)
-                                                        break
-                                                    end
-                                                end
-                                            end
-                                        end
-                                    end
-                                end
+                            if type(conn.Fire) == "function" then
+                                conn:Fire()
+                            elseif type(conn.Function) == "function" then
+                                conn.Function()
                             end
                         end)
-                        task.wait(0.05)
                     end
-                end)
+                end
+                return true
             end
         end
-    })
+        return false
+    end
+
+    -- Check which signal actually has the game's handler (avoids double-firing)
+    if type(getconnections) == "function" then
+        local ok1, c1 = pcall(getconnections, btn.MouseButton1Click)
+        if ok1 and type(c1) == "table" and #c1 > 0 then
+            return triggerSignal(btn.MouseButton1Click)
+        end
+        local ok2, c2 = pcall(getconnections, btn.Activated)
+        if ok2 and type(c2) == "table" and #c2 > 0 then
+            return triggerSignal(btn.Activated)
+        end
+    end
+
+    -- Fallback: ChestOpen ActionButtons uses MouseButton1Click (L849)
+    return triggerSignal(btn.MouseButton1Click)
 end
+
+local function GetButtonText(btn)
+    local top = btn:FindFirstChild("TopFrame")
+    if top then
+        if top:IsA("TextLabel") then return string.lower(top.Text) end
+        local lbl = top:FindFirstChildWhichIsA("TextLabel", true)
+        if lbl then return string.lower(lbl.Text) end
+    end
+    if btn:IsA("TextButton") and #btn.Text > 0 then
+        return string.lower(btn.Text)
+    end
+    local anyLbl = btn:FindFirstChildWhichIsA("TextLabel", true)
+    return anyLbl and string.lower(anyLbl.Text) or ""
+end
+
+local function IsActuallyVisible(obj)
+    local cur = obj
+    while cur and not cur:IsA("ScreenGui") do
+        if cur:IsA("GuiObject") and not cur.Visible then
+            return false
+        end
+        cur = cur.Parent
+    end
+    return (cur and cur:IsA("ScreenGui") and cur.Enabled == true) or false
+end
+
+local function FindVisibleSkipButton(chestGui)
+    for _, d in ipairs(chestGui:GetDescendants()) do
+        if d:IsA("GuiButton") and IsActuallyVisible(d) then
+            local nLow = string.lower(d.Name)
+            local tLow = GetButtonText(d)
+            -- Strictly match Skip only, never Reroll/Buy/RollAgain
+            if (string.find(nLow, "skip", 1, true) or string.find(tLow, "skip", 1, true))
+                and not string.find(nLow, "reroll", 1, true)
+                and not string.find(nLow, "roll", 1, true) then
+                return d
+            end
+        end
+    end
+    return nil
+end
+
+local function StartNativeAutoClaim()
+    if AutoClaimRunning then return end
+    AutoClaimRunning = true
+
+    task.spawn(function()
+        while AutoClaimEnabled do
+            local pg = LP:FindFirstChild("PlayerGui")
+            local chestGui = pg and pg:FindFirstChild("ChestOpen")
+
+            if chestGui and chestGui.Enabled then
+                local overlay = chestGui:FindFirstChild("Overlay")
+                local actionBtns = overlay and overlay:FindFirstChild("ActionButtons")
+                local mainBtn = actionBtns and actionBtns:FindFirstChild("Button")
+
+                -- 1. If Next / Claim / Claim All button is visible, fire its real Lua callback
+                if mainBtn and IsActuallyVisible(mainBtn) then
+                    local txt = GetButtonText(mainBtn)
+                    if txt == "" or string.find(txt, "next", 1, true) or string.find(txt, "claim", 1, true) then
+                        FireNativeSignal(mainBtn)
+                        task.wait(0.14)
+                    else
+                        task.wait(0.12)
+                    end
+                else
+                    -- 2. Otherwise if Skip / Skip All is visible during animation, fire it natively
+                    local skipBtn = FindVisibleSkipButton(chestGui)
+                    if skipBtn then
+                        FireNativeSignal(skipBtn)
+                        task.wait(0.14)
+                    else
+                        task.wait(0.10)
+                    end
+                end
+            else
+                -- Zero CPU usage while ChestOpen is closed
+                task.wait(0.35)
+            end
+        end
+        AutoClaimRunning = false
+    end)
+end
+
+-- Apne Tab me ye Toggle laga do:
+AutoGrindTab:CreateToggle({
+    Name = "Auto Claim All (Native)",
+    CurrentValue = false,
+    Flag = "AutoClaimAllNative",
+    Callback = function(Value)
+        AutoClaimEnabled = (Value == true)
+        if AutoClaimEnabled then
+            StartNativeAutoClaim()
+        end
+    end,
+})
 
 -- ==========================================
 -- DUNGEON HEROES | AUTO PLAY AGAIN
