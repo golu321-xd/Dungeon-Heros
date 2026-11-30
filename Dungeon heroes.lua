@@ -1,6 +1,128 @@
+-- ==========================================
+-- GAME LOCK GUARD (DUNGEON HEROES ONLY)
+-- ==========================================
 if not game:IsLoaded() then
-game.Loaded:Wait()
+    pcall(function() game.Loaded:Wait() end)
 end
+
+do
+    -- Optional: Agar Dungeon Heroes ka exact GameId daal doge toh 0 sec me instant check hoga
+    -- 0 chhodoge toh ye automatically Dungeon Heroes ke folders se verify kar lega (Lobby + Dungeons dono me)
+    local ALLOWED_GAME_ID = 7546582051
+
+    local RS = game:GetService("ReplicatedStorage")
+    local Players = game:GetService("Players")
+    local StarterGui = game:GetService("StarterGui")
+    local TweenService = game:GetService("TweenService")
+
+    local isDungeonHeroes = false
+
+    if ALLOWED_GAME_ID ~= 0 then
+        isDungeonHeroes = (game.GameId == ALLOWED_GAME_ID)
+    else
+        local sys = RS:FindFirstChild("Systems") or RS:WaitForChild("Systems", 1.5)
+        local wm  = RS:FindFirstChild("WorldModules")
+        if sys and wm and sys:FindFirstChild("Dungeons") and sys:FindFirstChild("Equipment") then
+            isDungeonHeroes = true
+        end
+    end
+
+    if not isDungeonHeroes then
+        local title = "Unsupported Game"
+        local msg   = "This script is not supported or stable for this game. Only works in Dungeon Heroes!"
+
+        -- 1. Roblox Native Notification (Backup)
+        pcall(function()
+            StarterGui:SetCore("SendNotification", {
+                Title = title,
+                Text = msg,
+                Duration = 5
+            })
+        end)
+
+        -- 2. Clean Top Toast Popup (Matches Dark Neon UI)
+        pcall(function()
+            local lp = Players.LocalPlayer or Players.PlayerAdded:Wait()
+            local pg = lp:WaitForChild("PlayerGui", 3)
+            if not pg then return end
+
+            local old = pg:FindFirstChild("SidGameLockNotice")
+            if old then old:Destroy() end
+
+            local sg = Instance.new("ScreenGui")
+            sg.Name = "SidGameLockNotice"
+            sg.ResetOnSpawn = false
+            sg.IgnoreGuiInset = true
+            sg.DisplayOrder = 999999
+            sg.Parent = pg
+
+            local box = Instance.new("Frame")
+            box.Size = UDim2.new(0, 320, 0, 56)
+            box.Position = UDim2.new(0.5, -160, 0, -70)
+            box.BackgroundColor3 = Color3.fromRGB(15, 17, 26)
+            box.BackgroundTransparency = 0.05
+            box.BorderSizePixel = 0
+            box.Parent = sg
+
+            local c = Instance.new("UICorner", box)
+            c.CornerRadius = UDim.new(0, 10)
+
+            local s = Instance.new("UIStroke", box)
+            s.Color = Color3.fromRGB(255, 78, 98)
+            s.Thickness = 1.5
+
+            local bar = Instance.new("Frame", box)
+            bar.Size = UDim2.new(0, 4, 1, -14)
+            bar.Position = UDim2.new(0, 7, 0, 7)
+            bar.BackgroundColor3 = Color3.fromRGB(255, 78, 98)
+            bar.BorderSizePixel = 0
+            Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 3)
+
+            local tLbl = Instance.new("TextLabel", box)
+            tLbl.Size = UDim2.new(1, -24, 0, 18)
+            tLbl.Position = UDim2.new(0, 18, 0, 6)
+            tLbl.BackgroundTransparency = 1
+            tLbl.Font = Enum.Font.GothamBlack
+            tLbl.TextSize = 12
+            tLbl.TextColor3 = Color3.fromRGB(255, 92, 112)
+            tLbl.TextXAlignment = Enum.TextXAlignment.Left
+            tLbl.Text = title
+
+            local mLbl = Instance.new("TextLabel", box)
+            mLbl.Size = UDim2.new(1, -24, 0, 28)
+            mLbl.Position = UDim2.new(0, 18, 0, 23)
+            mLbl.BackgroundTransparency = 1
+            mLbl.Font = Enum.Font.GothamMedium
+            mLbl.TextSize = 10
+            mLbl.TextColor3 = Color3.fromRGB(238, 242, 255)
+            mLbl.TextXAlignment = Enum.TextXAlignment.Left
+            mLbl.TextYAlignment = Enum.TextYAlignment.Top
+            mLbl.TextWrapped = true
+            mLbl.Text = msg
+
+            TweenService:Create(box, TweenInfo.new(0.3, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+                Position = UDim2.new(0.5, -160, 0, 18)
+            }):Play()
+
+            task.delay(4.5, function()
+                if box and box.Parent then
+                    local out = TweenService:Create(box, TweenInfo.new(0.25, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+                        Position = UDim2.new(0.5, -160, 0, -75)
+                    })
+                    out:Play()
+                    out.Completed:Connect(function()
+                        if sg and sg.Parent then sg:Destroy() end
+                    end)
+                end
+            end)
+        end)
+
+        return -- Yahi script ruk jayegi!
+    end
+end
+-- ==========================================
+-- ISKE NEECHE APNI MAIN SCRIPT RAKHO
+-- ==========================================
 
 local _Players = game:GetService("Players")
 local _RS = game:GetService("ReplicatedStorage")
