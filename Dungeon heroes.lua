@@ -7744,9 +7744,9 @@ do
 end
 
 --====================================================
--- DUNGEON HEROES | AUTO SKILL AURA + SELECTIVE SPAM
--- Dynamically Reads Slots 1-4 + Slot 5 (Mastery Ultimate)
--- Live Auto-Detect Dropdown + Selected-Only Toggle
+-- DUNGEON HEROES | AUTO SKILL AURA + SELECTIVE SPAM (FIXED)
+-- Detects Equipped Skills BEFORE Creating Dropdown
+-- Supports Slots 1-4 + Slot 5 (Ultimate) | Multi-Select
 --====================================================
 do
     local SkillAuraEnabled = false
@@ -7760,7 +7760,32 @@ do
 
     local Players = game:GetService("Players")
     local ReplicatedStorage = game:GetService("ReplicatedStorage")
+    local RunService = game:GetService("RunService")
     local LocalPlayer = Players.LocalPlayer
+
+    local function KeepCap()
+        local fn = setthreadidentity or setidentity or setthreadcontext
+        if type(fn) == "function" then
+            pcall(fn, 8)
+        end
+    end
+
+    local function RunGame(fn)
+        local done = false
+        local ok, r1, r2 = false, nil, nil
+        task.spawn(function()
+            ok, r1, r2 = pcall(fn)
+            done = true
+        end)
+        if not done then
+            local t0 = os.clock()
+            while not done and (os.clock() - t0 < 5) do
+                RunService.Heartbeat:Wait()
+            end
+        end
+        KeepCap()
+        return ok, r1, r2
+    end
 
     local Remotes = ReplicatedStorage:WaitForChild("Remotes")
     local UseSkillRemote = Remotes:WaitForChild("UseSkill")
@@ -7768,10 +7793,13 @@ do
     local InterruptSkillRemote = Remotes:WaitForChild("InterruptSkill")
     local UseUltimateRemote = Remotes:FindFirstChild("Masteries/UseUltimate")
 
-    local ProfileSystem = require(ReplicatedStorage.Systems.Profile)
-    local Items = require(ReplicatedStorage.Systems.Items)
-    local SkillsSystem = require(ReplicatedStorage.Systems.Skills)
-    local MasteriesSystem = require(ReplicatedStorage.Systems.Masteries)
+    local ProfileSystem, Items, SkillsSystem, MasteriesSystem
+    RunGame(function()
+        pcall(function() ProfileSystem = require(ReplicatedStorage.Systems.Profile) end)
+        pcall(function() Items = require(ReplicatedStorage.Systems.Items) end)
+        pcall(function() SkillsSystem = require(ReplicatedStorage.Systems.Skills) end)
+        pcall(function() MasteriesSystem = require(ReplicatedStorage.Systems.Masteries) end)
+    end)
 
     local SKILL_AURA_CONFIG = {
         KillRange = 200,
@@ -7779,103 +7807,136 @@ do
     }
 
     -- ==========================================
-    -- HELPER: CLEAN DISPLAY NAME FOR DROPDOWN
+    -- HELPER: CLEAN DISPLAY NAME
     -- ==========================================
     local function GetSkillDisplayName(SkillId)
-        local Ok, Data = pcall(function()
-            return SkillsSystem:GetSkillData(SkillId)
-        end)
-        if Ok and type(Data) == "table" then
-            local Nice = Data.DisplayName or Data.Name
-            if type(Nice) == "string" and #Nice > 0 then
-                return Nice
+        local Ok, Nice = RunGame(function()
+            if SkillsSystem then
+                local Data = SkillsSystem:GetSkillData(SkillId)
+                if type(Data) == "table" then
+                    local N = Data.DisplayName or Data.Name
+                    if type(N) == "string" and #N > 0 then
+                        return N
+                    end
+                end
             end
-        end
-        return SkillId
+            return SkillId
+        end)
+        return (Ok and type(Nice) == "string" and #Nice > 0) and Nice or SkillId
     end
 
     -- ==========================================
     -- LIVE AUTO-DETECTION FOR SLOTS 1-4 & SLOT 5 (ULTIMATE)
     -- ==========================================
     local function GetAllActiveSkills()
-        local ActiveSkills = {}
-        local Seen = {}
+        local Ok, Result = RunGame(function()
+            local ActiveSkills = {}
+            local Seen = {}
 
-        local function AddSkill(SkillId, IsUlt, SlotTag)
-            if type(SkillId) == "string" and #SkillId > 0 and not Seen[SkillId] then
-                Seen[SkillId] = true
-                local Display = GetSkillDisplayName(SkillId)
-                local Label = string.format("[%s] %s", SlotTag, Display)
-                table.insert(ActiveSkills, {
-                    Name = SkillId,
-                    DisplayName = Display,
-                    SlotTag = SlotTag,
-                    Label = Label,
-                    IsUltimate = IsUlt == true
-                })
+            local function AddSkill(SkillId, IsUlt, SlotTag, CustomDisplay)
+                if type(SkillId) == "string" and #SkillId > 0 and not Seen[SkillId] then
+                    Seen[SkillId] = true
+                    local Display = CustomDisplay
+                    if not (type(Display) == "string" and #Display > 0) then
+                        if SkillsSystem then
+                            local okD, d = pcall(function() return SkillsSystem:GetSkillData(SkillId) end)
+                            if okD and type(d) == "table" and type(d.DisplayName or d.Name) == "string" then
+                                Display = d.DisplayName or d.Name
+                            end
+                        end
+                    end
+                    Display = (type(Display) == "string" and #Display > 0) and Display or SkillId
+                    table.insert(ActiveSkills, {
+                        Name = SkillId,
+                        DisplayName = Display,
+                        SlotTag = SlotTag,
+                        Label = string.format("[%s] %s", SlotTag, Display),
+                        IsUltimate = IsUlt == true
+                    })
+                end
             end
-        end
 
-        -- 1. SLOTS 1 TO 4: Official Skills:GetSkillInActiveSlot(LocalPlayer, slot)
-        for Slot = 1, 4 do
-            local Ok, SkillName = pcall(function()
-                return SkillsSystem:GetSkillInActiveSlot(LocalPlayer, Slot)
-            end)
-            if Ok and type(SkillName) == "string" and #SkillName > 0 then
-                AddSkill(SkillName, false, "S" .. tostring(Slot))
+            -- 1. SLOTS 1-4 via Official Skills:GetSkillInActiveSlot
+            if SkillsSystem then
+                for Slot = 1, 4 do
+                    local okS, SkillName = pcall(function()
+                        return SkillsSystem:GetSkillInActiveSlot(LocalPlayer, Slot)
+                    end)
+                    if okS and type(SkillName) == "string" and #SkillName > 0 then
+                        AddSkill(SkillName, false, "S" .. tostring(Slot))
+                    end
+                end
             end
-        end
 
-        -- 2. SLOTS 1 TO 4 FALLBACK: Profile.Equipped.Skill1..4 -> Items:GetItemData().Skill
-        local Profile = nil
-        pcall(function()
-            Profile = ProfileSystem:GetProfile(LocalPlayer)
-        end)
+            -- 2. SLOTS 1-4 FALLBACK: ProfileSystem OR Direct PlayerGui.Profile.Equipped
+            local Profile = nil
+            if ProfileSystem then
+                pcall(function() Profile = ProfileSystem:GetProfile(LocalPlayer) end)
+            end
+            if not Profile then
+                local pg = LocalPlayer:FindFirstChild("PlayerGui")
+                Profile = pg and pg:FindFirstChild("Profile")
+            end
 
-        if Profile and Profile:FindFirstChild("Equipped") then
-            for Slot = 1, 4 do
-                local SlotFolder = Profile.Equipped:FindFirstChild("Skill" .. tostring(Slot))
-                if SlotFolder then
-                    for _, Child in ipairs(SlotFolder:GetChildren()) do
-                        local OkData, ItemData = pcall(function()
-                            return Items:GetItemData(Child.Name)
-                        end)
-                        if OkData and type(ItemData) == "table" and type(ItemData.Skill) == "string" then
-                            AddSkill(ItemData.Skill, false, "S" .. tostring(Slot))
+            if Profile and Profile:FindFirstChild("Equipped") then
+                for Slot = 1, 4 do
+                    local SlotFolder = Profile.Equipped:FindFirstChild("Skill" .. tostring(Slot))
+                    if SlotFolder then
+                        for _, Child in ipairs(SlotFolder:GetChildren()) do
+                            local SkillId = nil
+                            local NiceName = nil
+                            if Items then
+                                local okData, ItemData = pcall(function()
+                                    return Items:GetItemData(Child.Name)
+                                end)
+                                if okData and type(ItemData) == "table" then
+                                    if type(ItemData.Skill) == "string" and #ItemData.Skill > 0 then
+                                        SkillId = ItemData.Skill
+                                    end
+                                    if type(ItemData.DisplayName) == "string" and #ItemData.DisplayName > 0 then
+                                        NiceName = ItemData.DisplayName
+                                    end
+                                end
+                            end
+                            -- Pure Instance fallback (e.g. "ViridianSporestormSkill" -> "ViridianSporestorm")
+                            if not SkillId then
+                                SkillId = string.gsub(Child.Name, "Skill$", "")
+                            end
+                            AddSkill(SkillId, false, "S" .. tostring(Slot), NiceName)
                         end
                     end
                 end
             end
-        end
 
-        -- 3. SLOT 5 (MASTERY ULTIMATE)
-        local UltAdded = false
-        local OkUlt, UltTable = pcall(function()
-            return MasteriesSystem:GetEquippedUltimate(LocalPlayer)
+            -- 3. SLOT 5 (MASTERY ULTIMATE)
+            local UltAdded = false
+            if MasteriesSystem then
+                local okUlt, UltTable = pcall(function()
+                    return MasteriesSystem:GetEquippedUltimate(LocalPlayer)
+                end)
+                if okUlt and type(UltTable) == "table" and type(UltTable.abilityId) == "string" and #UltTable.abilityId > 0 then
+                    AddSkill(UltTable.abilityId, true, "ULT", UltTable.displayName or UltTable.name)
+                    UltAdded = true
+                end
+            end
+
+            if not UltAdded and Profile and Profile:FindFirstChild("Masteries") then
+                local ActiveMastery = Profile.Masteries:FindFirstChild("ActiveMastery")
+                if ActiveMastery and ActiveMastery:IsA("StringValue") and #ActiveMastery.Value > 0 then
+                    AddSkill(ActiveMastery.Value .. "Ultimate", true, "ULT", ActiveMastery.Value .. " Ultimate")
+                end
+            end
+
+            return ActiveSkills
         end)
 
-        if OkUlt and type(UltTable) == "table" and type(UltTable.abilityId) == "string" and #UltTable.abilityId > 0 then
-            AddSkill(UltTable.abilityId, true, "ULT")
-            UltAdded = true
-        end
-
-        if not UltAdded and Profile and Profile:FindFirstChild("Masteries") then
-            local ActiveMastery = Profile.Masteries:FindFirstChild("ActiveMastery")
-            if ActiveMastery and ActiveMastery:IsA("StringValue") and #ActiveMastery.Value > 0 then
-                AddSkill(ActiveMastery.Value .. "Ultimate", true, "ULT")
-            end
-        end
-
-        return ActiveSkills
+        return (Ok and type(Result) == "table") and Result or {}
     end
 
     -- ==========================================
-    -- AUTO-SYNC DROPDOWN WITH EQUIPPED SKILLS
+    -- BUILD OPTIONS & SAFE DROPDOWN REFRESH
     -- ==========================================
-    local function RefreshSkillDropdown(Force)
-        if not SkillDropdown then return end
-
-        local ActiveSkills = GetAllActiveSkills()
+    local function BuildDropdownData(ActiveSkills)
         local SigParts = {}
         local NewOptions = {}
         local NewMap = {}
@@ -7890,42 +7951,51 @@ do
             end
         end
 
-        local Signature = table.concat(SigParts, "|")
+        if #NewOptions == 0 then
+            NewOptions = {"No Skills Equipped"}
+        end
+
+        return NewOptions, NewMap, PreservedLabels, table.concat(SigParts, "|")
+    end
+
+    local function RefreshSkillDropdown(Force)
+        local ActiveSkills = GetAllActiveSkills()
+        local NewOptions, NewMap, PreservedLabels, Signature = BuildDropdownData(ActiveSkills)
+
         if not Force and Signature == LastEquipSignature then
             return
         end
         LastEquipSignature = Signature
         LabelToSkillId = NewMap
 
-        if #NewOptions == 0 then
-            NewOptions = {"No Skills Equipped"}
-        end
+        if type(SkillDropdown) ~= "table" then return end
+        KeepCap()
 
-        pcall(function()
-            SkillDropdown:Refresh(NewOptions, PreservedLabels)
-        end)
+        if type(SkillDropdown.Refresh) == "function" then
+            local ok1 = pcall(function() SkillDropdown:Refresh(NewOptions, PreservedLabels) end)
+            if not ok1 then
+                pcall(function() SkillDropdown:Refresh(NewOptions) end)
+            end
+        elseif type(SkillDropdown.SetOptions) == "function" then
+            pcall(function() SkillDropdown:SetOptions(NewOptions) end)
+        elseif type(SkillDropdown.Update) == "function" then
+            pcall(function() SkillDropdown:Update(NewOptions) end)
+        end
     end
 
-    -- Watch Profile.Equipped & Mastery changes to auto-update dropdown live
     local function HookEquippedWatchers()
         local DebouncePending = false
         local function QueueRefresh()
             if DebouncePending then return end
             DebouncePending = true
-            task.delay(0.25, function()
+            task.delay(0.3, function()
                 DebouncePending = false
                 RefreshSkillDropdown(false)
             end)
         end
 
-        local Profile = nil
-        pcall(function()
-            Profile = ProfileSystem:GetProfile(LocalPlayer)
-        end)
-        if not Profile then
-            local pg = LocalPlayer:FindFirstChild("PlayerGui")
-            Profile = pg and pg:FindFirstChild("Profile")
-        end
+        local pg = LocalPlayer:FindFirstChild("PlayerGui")
+        local Profile = pg and pg:FindFirstChild("Profile")
         if not Profile then return end
 
         local Equipped = Profile:FindFirstChild("Equipped")
@@ -7950,21 +8020,25 @@ do
     -- GET EXACT HIT COUNT FOR ANY SKILL
     -- ==========================================
     local function GetSkillHitsCount(SkillName)
-        local OkHitTbl, HitTable = pcall(function()
-            return SkillsSystem:GetSkillHitTable(LocalPlayer, SkillName)
-        end)
-        if OkHitTbl and type(HitTable) == "table" and #HitTable > 0 then
-            return #HitTable
-        end
+        local Ok, Count = RunGame(function()
+            if SkillsSystem then
+                local okH, HitTable = pcall(function()
+                    return SkillsSystem:GetSkillHitTable(LocalPlayer, SkillName)
+                end)
+                if okH and type(HitTable) == "table" and #HitTable > 0 then
+                    return #HitTable
+                end
 
-        local OkData, SkillData = pcall(function()
-            return SkillsSystem:GetSkillData(SkillName)
+                local okD, SkillData = pcall(function()
+                    return SkillsSystem:GetSkillData(SkillName)
+                end)
+                if okD and type(SkillData) == "table" and type(SkillData.Hits) == "table" and #SkillData.Hits > 0 then
+                    return #SkillData.Hits
+                end
+            end
+            return 1
         end)
-        if OkData and type(SkillData) == "table" and type(SkillData.Hits) == "table" and #SkillData.Hits > 0 then
-            return #SkillData.Hits
-        end
-
-        return 1
+        return (Ok and type(Count) == "number" and Count > 0) and Count or 1
     end
 
     -- ==========================================
@@ -8072,8 +8146,7 @@ do
                         task.wait(0.03)
                         InterruptSkillRemote:FireServer()
 
-                        local Speed = SKILL_AURA_CONFIG.AttackSpeed
-                        task.wait(Speed)
+                        task.wait(SKILL_AURA_CONFIG.AttackSpeed)
                     end
                 else
                     task.wait(0.1)
@@ -8084,8 +8157,23 @@ do
     end
 
     -- ==========================================
+    -- PRE-DETECT SKILLS BEFORE CREATING DROPDOWN
+    -- ==========================================
+    local InitialSkills = GetAllActiveSkills()
+    local WaitStart = os.clock()
+    while #InitialSkills == 0 and (os.clock() - WaitStart < 2.5) do
+        task.wait(0.2)
+        InitialSkills = GetAllActiveSkills()
+    end
+
+    local InitialOptions, InitialMap, _, InitialSig = BuildDropdownData(InitialSkills)
+    LabelToSkillId = InitialMap
+    LastEquipSignature = InitialSig
+
+    -- ==========================================
     -- UI CONTROLS ON MAINTAB
     -- ==========================================
+    KeepCap()
     MainTab:CreateToggle({
         Name = "Skill Aura",
         CurrentValue = false,
@@ -8110,35 +8198,46 @@ do
 
     SkillDropdown = MainTab:CreateDropdown({
         Name = "Select Skills to Spam",
-        Options = {"Detecting Skills..."},
+        Options = InitialOptions,
         CurrentOption = {},
         MultipleOptions = true,
         Flag = "SkillAuraSelectedSkills",
         Callback = function(Selected)
             table.clear(SelectedSkillsMap)
+
+            local function AddLabel(Label)
+                if type(Label) ~= "string" then return end
+                local SkillId = LabelToSkillId[Label] or Label
+                if SkillId ~= "No Skills Equipped" then
+                    SelectedSkillsMap[SkillId] = true
+                end
+            end
+
             if type(Selected) == "table" then
-                for _, Label in ipairs(Selected) do
-                    local SkillId = LabelToSkillId[Label] or Label
-                    if type(SkillId) == "string" and SkillId ~= "No Skills Equipped" and SkillId ~= "Detecting Skills..." then
-                        SelectedSkillsMap[SkillId] = true
+                for k, v in pairs(Selected) do
+                    if type(k) == "number" and type(v) == "string" then
+                        AddLabel(v)
+                    elseif type(k) == "string" and v == true then
+                        AddLabel(k)
                     end
                 end
             elseif type(Selected) == "string" then
-                local SkillId = LabelToSkillId[Selected] or Selected
-                if SkillId ~= "No Skills Equipped" and SkillId ~= "Detecting Skills..." then
-                    SelectedSkillsMap[SkillId] = true
-                end
+                AddLabel(Selected)
             end
         end
     })
 
-    -- Initial auto-detect + live watchers
-    task.defer(function()
-        RefreshSkillDropdown(true)
-        HookEquippedWatchers()
-    end)
+    MainTab:CreateButton({
+        Name = "Refresh Equipped Skills",
+        Callback = function()
+            RefreshSkillDropdown(true)
+        end
+    })
+
+    task.defer(HookEquippedWatchers)
 end
 
+                                        
 UtilityTab:CreateSection("Auto Booster")
 
 -- ==========================================
