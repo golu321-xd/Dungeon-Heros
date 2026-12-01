@@ -7140,6 +7140,36 @@ end,
 
 })
 
+MiscellaneousTab:CreateButton({
+Name = "WARDOBE STUDIO",
+Callback = function()
+Rayfield:Notify({
+Title = "Script By Sid",
+Content = "Loading Emote V2...",
+Duration = 2,
+Image = 4483362458,
+})
+
+task.spawn(function()  
+        local ok, err = pcall(function()  
+            loadstring(game:HttpGet("https://pastebin.com/raw/aP8LXPzi"))()  
+        end)  
+
+        if ok then  
+            Rayfield:Notify({  
+                Title = "Script By Sid",  
+                Content = "Emote V2 Loaded ✓",  
+                Duration = 3,  
+                Image = 4483362458,  
+            })  
+        else  
+            warn("Emote V2 Script Error:", err)  
+        end  
+    end)  
+end,
+
+})
+
 UtilityTab:CreateSection("Tween Mobs")
 
 --========================================================
