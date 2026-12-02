@@ -7173,11 +7173,11 @@ end,
 UtilityTab:CreateSection("Tween Mobs")
 
 --====================================================
--- DUNGEON HEROES | AUTO MOBS V3 (REAL WALK + PERFECT PLATFORM FLY)
--- * Fly Mode: Unchanged (Platform Smooth Glide, Fixed 150, Height Slider, Auto Drop, Auto Noclip)
--- * Walk Mode: 100% Real Walking Animation (Zero Slide, Zero CFrame Push)
---   + Line-of-Sight Direct Run + Forward-Only Pathfinding (Never Goes Backwards)
---   + Max 500 Speed Locked Against WalkspeedManager (No Auto Noclip)
+-- DUNGEON HEROES | AUTO MOBS V4 (FIXED REAL WALK + PERFECT FLY)
+-- * Fly Mode: Same Perfect Platform Glide (Locked 150, Height Slider, Auto Drop, Auto Noclip)
+-- * Walk Mode: Native Humanoid:MoveTo (Works With Mobile Controls, Zero Slide)
+--   + Smooth Auto-Brake (No Overshoot / Never Goes Backwards on High Speed)
+--   + Forward-Only Pathfinding + WalkSpeed Lock (Max 500, No Auto Noclip)
 -- * Separate Noclip Toggle: Default OFF, NO Flag
 --====================================================
 do
@@ -7209,7 +7209,9 @@ do
     -- Walk State
     local DefaultWalkSpeed = nil
     local WalkMovingNow = false
+    local ActiveWalkSpeed = 80
     local SettingWS = false
+    local LockedHum = nil
     local WSConn = nil
 
     -- Pathfinding State (Walk Mode)
@@ -7302,26 +7304,41 @@ do
         LastStuckCheckPos = nil
     end
 
-    -- Locks Humanoid.WalkSpeed cleanly so WalkspeedManager doesn't reset it while walking
+    local function ApplyWalkSpeed(hum, spd)
+        if not hum then return end
+        ActiveWalkSpeed = spd
+        if math.abs(hum.WalkSpeed - spd) > 0.5 then
+            SettingWS = true
+            hum.WalkSpeed = spd
+            SettingWS = false
+        end
+    end
+
     local function EnsureWalkSpeedLock(hum)
         if not hum then return end
-        if WSConn then return end
+        if LockedHum == hum and WSConn then return end
+        if WSConn then
+            WSConn:Disconnect()
+            WSConn = nil
+        end
+        LockedHum = hum
         WSConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
             if AutoMobsEnabled and AutoMobsMode == "Walk" and WalkMovingNow and not SettingWS then
-                local targetSpeed = math.clamp(WalkSpeedValue, 16, MAX_WALK_SPEED)
-                if math.abs(hum.WalkSpeed - targetSpeed) > 0.5 then
+                if math.abs(hum.WalkSpeed - ActiveWalkSpeed) > 0.5 then
                     SettingWS = true
-                    hum.WalkSpeed = targetSpeed
+                    hum.WalkSpeed = ActiveWalkSpeed
                     SettingWS = false
                 end
             end
         end)
     end
 
-    local function StopWalkingCleanly(hum)
+    local function StopWalkingCleanly(hum, hrp)
         WalkMovingNow = false
         if hum then
-            hum:Move(Vector3.zero, false)
+            if hrp then
+                hum:MoveTo(hrp.Position)
+            end
             if DefaultWalkSpeed then
                 SettingWS = true
                 hum.WalkSpeed = DefaultWalkSpeed
@@ -7350,7 +7367,8 @@ do
         ClearWalkPath()
         local char = LP.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
-        StopWalkingCleanly(hum)
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        StopWalkingCleanly(hum, hrp)
     end
 
     -- ==========================================
@@ -7405,7 +7423,6 @@ do
         local vec = toPos - fromPos
         if vec.Magnitude < 2 then return true end
 
-        -- Check at knee height and chest height so low fences/walls aren't missed
         local hit1 = workspace:Raycast(fromPos + Vector3.new(0, 0.5, 0), vec, LOSRayParams)
         if hit1 then return false end
         local hit2 = workspace:Raycast(fromPos + Vector3.new(0, 2.2, 0), vec, LOSRayParams)
@@ -7414,7 +7431,6 @@ do
         return true
     end
 
-    -- Picks strictly the next waypoint AHEAD of the player's live position (NEVER backwards)
     local function PickForwardWaypointIndex(wps, livePos)
         if #wps < 2 then return #wps end
 
@@ -7429,13 +7445,12 @@ do
             end
         end
 
-        -- If player already passed closestIdx, jump straight to closestIdx + 1
         if closestIdx < #wps then
             local pCurr = wps[closestIdx].Position
             local pNext = wps[closestIdx + 1].Position
             local seg = Vector3.new(pNext.X - pCurr.X, 0, pNext.Z - pCurr.Z)
             local toCurr = Vector3.new(pCurr.X - livePos.X, 0, pCurr.Z - livePos.Z)
-            if toCurr.Magnitude <= 4.5 or (seg.Magnitude > 0.01 and toCurr:Dot(seg) <= 0) then
+            if toCurr.Magnitude <= 6 or (seg.Magnitude > 0.01 and toCurr:Dot(seg) <= 0) then
                 return closestIdx + 1
             end
         end
@@ -7483,7 +7498,7 @@ do
     end
 
     -- ==========================================
-    -- NOCLIP PHYSICS LOOP (Stepped)
+    -- NOCLIP LOOP (Stepped) & SPEED ENFORCER (RenderStepped)
     -- ==========================================
     RunService.Stepped:Connect(function()
         local active = IsNoclipActive()
@@ -7502,6 +7517,16 @@ do
         elseif WasNoclipActive then
             WasNoclipActive = false
             RestoreCollision()
+        end
+    end)
+
+    RunService.RenderStepped:Connect(function()
+        if AutoMobsEnabled and AutoMobsMode == "Walk" and WalkMovingNow and LockedHum and LockedHum.Parent then
+            if math.abs(LockedHum.WalkSpeed - ActiveWalkSpeed) > 0.5 then
+                SettingWS = true
+                LockedHum.WalkSpeed = ActiveWalkSpeed
+                SettingWS = false
+            end
         end
     end)
 
@@ -7529,7 +7554,7 @@ do
         -- ======================================
         if AutoMobsMode == "Fly" then
             if WalkMovingNow then
-                StopWalkingCleanly(hum)
+                StopWalkingCleanly(hum, hrp)
                 ClearWalkPath()
             end
 
@@ -7579,7 +7604,7 @@ do
             end
 
         -- ======================================
-        -- WALK MODE (100% REAL WALK, ZERO SLIDE, NEVER GOES BACKWARDS)
+        -- WALK MODE (NATIVE MoveTo + AUTO-BRAKE + ZERO BACKTRACK)
         -- ======================================
         else
             if FlyActiveNow or FlyPos ~= nil then
@@ -7591,51 +7616,45 @@ do
             if not mobPos then
                 if WalkMovingNow or #CurrentWaypoints > 0 then
                     ClearWalkPath()
-                    StopWalkingCleanly(hum)
+                    StopWalkingCleanly(hum, hrp)
                 end
                 return
             end
 
             local curPos = hrp.Position
-            local flatDistToMob = Vector3.new(mobPos.X - curPos.X, 0, mobPos.Z - curPos.Z).Magnitude
+            local flatToMob = Vector3.new(mobPos.X - curPos.X, 0, mobPos.Z - curPos.Z)
+            local flatDistToMob = flatToMob.Magnitude
 
+            -- Stop cleanly right next to mob
             if flatDistToMob <= WALK_STOP_DIST and math.abs(mobPos.Y - curPos.Y) < 10 then
-                -- Reached mob: stop walking cleanly (no jitter)
                 if WalkMovingNow then
-                    StopWalkingCleanly(hum)
+                    StopWalkingCleanly(hum, hrp)
                 end
                 return
             end
 
-            -- Save natural walkspeed safely once
             if not DefaultWalkSpeed then
                 DefaultWalkSpeed = (hum.WalkSpeed >= 12 and hum.WalkSpeed <= 45) and hum.WalkSpeed or 16
             end
 
-            -- Keep character upright with real running animation & natural rotation
             hum.PlatformStand = false
             hum.AutoRotate = true
 
-            local targetSpeed = math.clamp(WalkSpeedValue, 16, MAX_WALK_SPEED)
-            WalkMovingNow = true
-            if math.abs(hum.WalkSpeed - targetSpeed) > 0.5 then
-                SettingWS = true
-                hum.WalkSpeed = targetSpeed
-                SettingWS = false
-            end
-
+            local maxSpeed = math.clamp(WalkSpeedValue, 16, MAX_WALK_SPEED)
             local moveTargetPos = mobPos
             local needJump = false
+            local distToMoveTarget = flatDistToMob
 
-            -- 1. If clear Line-of-Sight to mob: run STRAIGHT forward (zero pathfinding backtrack!)
+            -- 1. Direct Line-of-Sight: walk straight to mob
             if HasClearLineOfSight(char, curPos, mobPos) then
                 if #CurrentWaypoints > 0 then
                     table.clear(CurrentWaypoints)
                     CurrentWpIndex = 1
                 end
                 moveTargetPos = mobPos
+                distToMoveTarget = flatDistToMob
             else
-                -- 2. Wall / corner / stairs in the way: use forward-only Pathfinding
+                -- 2. Wall / corner / stairs: forward-only Pathfinding
                 local needPath = (PathTargetMob ~= targetMob)
                     or (not LastPathTargetPos)
                     or ((mobPos - LastPathTargetPos).Magnitude > 14)
@@ -7647,9 +7666,9 @@ do
                 end
 
                 if #CurrentWaypoints > 0 and CurrentWpIndex <= #CurrentWaypoints then
-                    local reachRadius = math.clamp(targetSpeed * dt + 4, 4.5, 16)
+                    -- Large reach radius at high speeds prevents overshooting waypoints
+                    local reachRadius = math.clamp(maxSpeed * dt * 1.6 + 5, 6, 22)
 
-                    -- Advance past reached OR already-passed waypoints (prevents turning backwards)
                     while CurrentWpIndex < #CurrentWaypoints do
                         local wp = CurrentWaypoints[CurrentWpIndex]
                         local nextWp = CurrentWaypoints[CurrentWpIndex + 1]
@@ -7669,6 +7688,7 @@ do
                     local activeWp = CurrentWaypoints[CurrentWpIndex]
                     if activeWp then
                         moveTargetPos = activeWp.Position
+                        distToMoveTarget = Vector3.new(moveTargetPos.X - curPos.X, 0, moveTargetPos.Z - curPos.Z).Magnitude
                         if activeWp.Action == Enum.PathWaypointAction.Jump then
                             needJump = true
                         end
@@ -7676,12 +7696,24 @@ do
                 end
             end
 
-            -- 3. Anti-stuck watchdog (jump + fresh path if truly blocked on a corner)
+            -- 3. Smooth Auto-Brake near mob/corners (prevents overshoot & going backwards at 300-500 speed)
+            local effectiveSpeed = maxSpeed
+            if flatDistToMob < 24 then
+                local safeBrakeSpeed = math.max(20, (flatDistToMob - WALK_STOP_DIST) * 6)
+                effectiveSpeed = math.min(maxSpeed, safeBrakeSpeed)
+            elseif moveTargetPos ~= mobPos and distToMoveTarget < 18 then
+                effectiveSpeed = math.min(maxSpeed, math.max(32, distToMoveTarget * 6))
+            end
+
+            WalkMovingNow = true
+            ApplyWalkSpeed(hum, effectiveSpeed)
+
+            -- 4. Anti-stuck watchdog
             local now = os.clock()
             if not LastStuckCheckPos then
                 LastStuckCheckPos = curPos
                 LastStuckCheckTime = now
-            elseif (now - LastStuckCheckTime) >= 0.5 then
+            elseif (now - LastStuckCheckTime) >= 0.55 then
                 if (curPos - LastStuckCheckPos).Magnitude < 2 then
                     needJump = true
                     RequestPathAsync(curPos, targetMob, mobPos)
@@ -7690,11 +7722,8 @@ do
                 LastStuckCheckTime = now
             end
 
-            -- 4. Pure Native Roblox Walking (100% real leg animation, ZERO CFrame sliding!)
-            local flatDir = Vector3.new(moveTargetPos.X - curPos.X, 0, moveTargetPos.Z - curPos.Z)
-            if flatDir.Magnitude > 0.1 then
-                hum:Move(flatDir.Unit, false)
-            end
+            -- 5. Native Roblox Walking (Works on Mobile + Real Walk Animation + Zero Slide!)
+            hum:MoveTo(moveTargetPos)
             if needJump then
                 hum.Jump = true
             end
@@ -7706,6 +7735,7 @@ do
         FlyActiveNow = false
         WalkMovingNow = false
         DefaultWalkSpeed = nil
+        LockedHum = nil
         if WSConn then
             WSConn:Disconnect()
             WSConn = nil
@@ -7750,7 +7780,10 @@ do
                 else
                     ClearWalkPath()
                     local char = LP.Character
-                    StopWalkingCleanly(char and char:FindFirstChildOfClass("Humanoid"))
+                    StopWalkingCleanly(
+                        char and char:FindFirstChildOfClass("Humanoid"),
+                        char and char:FindFirstChild("HumanoidRootPart")
+                    )
                 end
                 AutoMobsMode = picked
             end
