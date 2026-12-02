@@ -7173,11 +7173,12 @@ end,
 UtilityTab:CreateSection("Tween Mobs")
 
 --====================================================
--- DUNGEON HEROES | AUTO MOBS V4 (FIXED REAL WALK + PERFECT FLY)
--- * Fly Mode: Same Perfect Platform Glide (Locked 150, Height Slider, Auto Drop, Auto Noclip)
--- * Walk Mode: Native Humanoid:MoveTo (Works With Mobile Controls, Zero Slide)
---   + Smooth Auto-Brake (No Overshoot / Never Goes Backwards on High Speed)
---   + Forward-Only Pathfinding + WalkSpeed Lock (Max 500, No Auto Noclip)
+-- DUNGEON HEROES | AUTO MOBS V5 (REAL SPEED WALK + PERFECT FLY)
+-- * Fly Mode: Unchanged (Platform Glide, Locked 150, Height Slider, Auto Drop, Auto Noclip)
+-- * Walk Mode: Slider Speed (16-500) Works Instantly Even Against WalkspeedManager
+--   + Native Humanoid:MoveTo + Synced Run Animation (Zero Slide)
+--   + Physics Velocity Assist (No CFrame Teleport / No Wall Bounce)
+--   + Smart Anti-Overshoot Stop (Never Runs Past Mob & Backtracks)
 -- * Separate Noclip Toggle: Default OFF, NO Flag
 --====================================================
 do
@@ -7210,6 +7211,7 @@ do
     local DefaultWalkSpeed = nil
     local WalkMovingNow = false
     local ActiveWalkSpeed = 80
+    local ActiveMoveDir = Vector3.zero
     local SettingWS = false
     local LockedHum = nil
     local WSConn = nil
@@ -7304,6 +7306,23 @@ do
         LastStuckCheckPos = nil
     end
 
+    -- Syncs run/walk animation playback speed so high speed looks like real sprinting (no slow sliding)
+    local function SyncRunAnimSpeed(hum, speed)
+        if not hum then return end
+        local animator = hum:FindFirstChildOfClass("Animator")
+        if not animator then return end
+
+        local animMult = speed and math.clamp(speed / 22, 1, 4.5) or 1
+        for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+            local n = string.lower(track.Name or "")
+            if string.find(n, "run", 1, true) or string.find(n, "walk", 1, true) then
+                pcall(function()
+                    track:AdjustSpeed(animMult)
+                end)
+            end
+        end
+    end
+
     local function ApplyWalkSpeed(hum, spd)
         if not hum then return end
         ActiveWalkSpeed = spd
@@ -7335,9 +7354,12 @@ do
 
     local function StopWalkingCleanly(hum, hrp)
         WalkMovingNow = false
+        ActiveMoveDir = Vector3.zero
         if hum then
+            SyncRunAnimSpeed(hum, nil)
             if hrp then
                 hum:MoveTo(hrp.Position)
+                hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, 0)
             end
             if DefaultWalkSpeed then
                 SettingWS = true
@@ -7498,7 +7520,8 @@ do
     end
 
     -- ==========================================
-    -- NOCLIP LOOP (Stepped) & SPEED ENFORCER (RenderStepped)
+    -- PRE-PHYSICS LOOP (Stepped): NOCLIP + SPEED OVERRIDE
+    -- Runs right BEFORE Roblox physics so WalkspeedManager can't cap speed!
     -- ==========================================
     RunService.Stepped:Connect(function()
         local active = IsNoclipActive()
@@ -7518,14 +7541,25 @@ do
             WasNoclipActive = false
             RestoreCollision()
         end
-    end)
 
-    RunService.RenderStepped:Connect(function()
-        if AutoMobsEnabled and AutoMobsMode == "Walk" and WalkMovingNow and LockedHum and LockedHum.Parent then
-            if math.abs(LockedHum.WalkSpeed - ActiveWalkSpeed) > 0.5 then
-                SettingWS = true
-                LockedHum.WalkSpeed = ActiveWalkSpeed
-                SettingWS = false
+        -- Enforce WalkSpeed + real physics velocity right before simulation
+        if AutoMobsEnabled and AutoMobsMode == "Walk" and WalkMovingNow and char then
+            local hum = char:FindFirstChildOfClass("Humanoid")
+            local hrp = char:FindFirstChild("HumanoidRootPart")
+            if hum and hrp and hum.Health > 0 then
+                if math.abs(hum.WalkSpeed - ActiveWalkSpeed) > 0.5 then
+                    SettingWS = true
+                    hum.WalkSpeed = ActiveWalkSpeed
+                    SettingWS = false
+                end
+                if ActiveMoveDir.Magnitude > 0.05 then
+                    local vel = hrp.AssemblyLinearVelocity
+                    hrp.AssemblyLinearVelocity = Vector3.new(
+                        ActiveMoveDir.X * ActiveWalkSpeed,
+                        vel.Y,
+                        ActiveMoveDir.Z * ActiveWalkSpeed
+                    )
+                end
             end
         end
     end)
@@ -7543,6 +7577,7 @@ do
             ReleaseFlyToGround()
             ClearWalkPath()
             WalkMovingNow = false
+            ActiveMoveDir = Vector3.zero
             return
         end
 
@@ -7604,7 +7639,7 @@ do
             end
 
         -- ======================================
-        -- WALK MODE (NATIVE MoveTo + AUTO-BRAKE + ZERO BACKTRACK)
+        -- WALK MODE (FULL SLIDER SPEED 16-500 + REAL WALK ANIM + ZERO BACKTRACK)
         -- ======================================
         else
             if FlyActiveNow or FlyPos ~= nil then
@@ -7643,18 +7678,16 @@ do
             local maxSpeed = math.clamp(WalkSpeedValue, 16, MAX_WALK_SPEED)
             local moveTargetPos = mobPos
             local needJump = false
-            local distToMoveTarget = flatDistToMob
 
-            -- 1. Direct Line-of-Sight: walk straight to mob
+            -- 1. Direct Line-of-Sight: run straight to mob at FULL slider speed
             if HasClearLineOfSight(char, curPos, mobPos) then
                 if #CurrentWaypoints > 0 then
                     table.clear(CurrentWaypoints)
                     CurrentWpIndex = 1
                 end
                 moveTargetPos = mobPos
-                distToMoveTarget = flatDistToMob
             else
-                -- 2. Wall / corner / stairs: forward-only Pathfinding
+                -- 2. Wall / corner / stairs: forward-only Pathfinding (NO waypoint speed brake!)
                 local needPath = (PathTargetMob ~= targetMob)
                     or (not LastPathTargetPos)
                     or ((mobPos - LastPathTargetPos).Magnitude > 14)
@@ -7666,8 +7699,7 @@ do
                 end
 
                 if #CurrentWaypoints > 0 and CurrentWpIndex <= #CurrentWaypoints then
-                    -- Large reach radius at high speeds prevents overshooting waypoints
-                    local reachRadius = math.clamp(maxSpeed * dt * 1.6 + 5, 6, 22)
+                    local reachRadius = math.clamp(maxSpeed * dt * 1.6 + 5, 6, 24)
 
                     while CurrentWpIndex < #CurrentWaypoints do
                         local wp = CurrentWaypoints[CurrentWpIndex]
@@ -7688,7 +7720,6 @@ do
                     local activeWp = CurrentWaypoints[CurrentWpIndex]
                     if activeWp then
                         moveTargetPos = activeWp.Position
-                        distToMoveTarget = Vector3.new(moveTargetPos.X - curPos.X, 0, moveTargetPos.Z - curPos.Z).Magnitude
                         if activeWp.Action == Enum.PathWaypointAction.Jump then
                             needJump = true
                         end
@@ -7696,19 +7727,34 @@ do
                 end
             end
 
-            -- 3. Smooth Auto-Brake near mob/corners (prevents overshoot & going backwards at 300-500 speed)
-            local effectiveSpeed = maxSpeed
-            if flatDistToMob < 24 then
-                local safeBrakeSpeed = math.max(20, (flatDistToMob - WALK_STOP_DIST) * 6)
-                effectiveSpeed = math.min(maxSpeed, safeBrakeSpeed)
-            elseif moveTargetPos ~= mobPos and distToMoveTarget < 18 then
-                effectiveSpeed = math.min(maxSpeed, math.max(32, distToMoveTarget * 6))
+            -- 3. Only prevent single-frame overshoot right at the mob (FULL speed everywhere else!)
+            local remToMob = math.max(0, flatDistToMob - WALK_STOP_DIST)
+            local noOvershootCap = math.max(24, remToMob / 0.07)
+            local effectiveSpeed = math.min(maxSpeed, noOvershootCap)
+
+            local flatToTarget = Vector3.new(moveTargetPos.X - curPos.X, 0, moveTargetPos.Z - curPos.Z)
+            if flatToTarget.Magnitude > 0.1 then
+                ActiveMoveDir = flatToTarget.Unit
+            else
+                ActiveMoveDir = Vector3.zero
             end
 
             WalkMovingNow = true
             ApplyWalkSpeed(hum, effectiveSpeed)
+            SyncRunAnimSpeed(hum, effectiveSpeed)
 
-            -- 4. Anti-stuck watchdog
+            -- 4. Native MoveTo for real leg animation & turning + real physics velocity push
+            hum:MoveTo(moveTargetPos)
+            if ActiveMoveDir.Magnitude > 0.05 then
+                local vel = hrp.AssemblyLinearVelocity
+                hrp.AssemblyLinearVelocity = Vector3.new(
+                    ActiveMoveDir.X * effectiveSpeed,
+                    vel.Y,
+                    ActiveMoveDir.Z * effectiveSpeed
+                )
+            end
+
+            -- 5. Anti-stuck watchdog
             local now = os.clock()
             if not LastStuckCheckPos then
                 LastStuckCheckPos = curPos
@@ -7722,8 +7768,6 @@ do
                 LastStuckCheckTime = now
             end
 
-            -- 5. Native Roblox Walking (Works on Mobile + Real Walk Animation + Zero Slide!)
-            hum:MoveTo(moveTargetPos)
             if needJump then
                 hum.Jump = true
             end
@@ -7734,6 +7778,7 @@ do
         FlyPos = nil
         FlyActiveNow = false
         WalkMovingNow = false
+        ActiveMoveDir = Vector3.zero
         DefaultWalkSpeed = nil
         LockedHum = nil
         if WSConn then
@@ -7798,7 +7843,11 @@ do
         CurrentValue = 80,
         Flag = "SidAutoMobsWalkSpeed",
         Callback = function(Value)
-            WalkSpeedValue = math.clamp(tonumber(Value) or 80, 16, MAX_WALK_SPEED)
+            local num = tonumber(Value)
+            if not num and type(Value) == "table" then
+                num = tonumber(Value.Value or Value[1])
+            end
+            WalkSpeedValue = math.clamp(num or 80, 16, MAX_WALK_SPEED)
         end
     })
 
@@ -7810,7 +7859,11 @@ do
         CurrentValue = 12,
         Flag = "SidFlyHeight",
         Callback = function(Value)
-            FlyHeightValue = math.clamp(tonumber(Value) or 12, 0, 50)
+            local num = tonumber(Value)
+            if not num and type(Value) == "table" then
+                num = tonumber(Value.Value or Value[1])
+            end
+            FlyHeightValue = math.clamp(num or 12, 0, 50)
         end
     })
 
@@ -7826,6 +7879,7 @@ do
         end
     })
 end
+
 
 --====================================================
 -- DUNGEON HEROES | AUTO SKILL AURA + SELECTIVE SPAM (FIXED)
