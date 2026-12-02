@@ -7773,6 +7773,678 @@ do
     end)
 end
 
+
+--========================================================
+-- DUNGEON HEROES | AUTO MOBS V8 (GROUND PATHFINDING WALK)
+-- * 100% Ground Walking (No Flying / No Platform / No NoClip)
+-- * Smart PathfindingService Navigation + Anti-Stuck Auto Jump
+-- * Adjustable Walk Speed (16-300) + Stop Distance Slider
+-- * Keeps Area-Wise Room Lock + Unattackable Mob Cooldown
+--========================================================
+do
+    local Players = game:GetService("Players")
+    local RunService = game:GetService("RunService")
+    local PathfindingService = game:GetService("PathfindingService")
+
+    local Player = Players.LocalPlayer
+
+    -- CONFIGURABLE SETTINGS
+    local WalkSpeed = 65
+    local StopDistance = 10
+
+    local AREA_ANCHOR_RADIUS = 105
+    local AREA_LINK_RADIUS = 72
+    local UNATTACKABLE_TIMEOUT = 2.4
+    local UNATTACKABLE_COOLDOWN = 6.0
+
+    local AutoMobs = false
+    local RunId = 0
+    local SavedWalkSpeed = nil
+
+    local MovementConnection = nil
+    local PathBlockedConn = nil
+    local ActivePath = nil
+
+    local CurrentTargetMob = nil
+    local ActiveAreaAnchor = nil
+    local TargetTrackedHP = nil
+    local TargetLastDamageTime = 0
+    local UnattackableUntil = {}
+
+    -- Pathfinding State
+    local CurrentWaypoints = {}
+    local WaypointIndex = 1
+    local LastPathTargetPos = nil
+    local LastPathMob = nil
+    local LastPathTime = 0
+    local ForceRecompute = false
+    local IsComputingPath = false
+
+    -- Anti-Stuck State
+    local LastStuckCheckPos = nil
+    local LastStuckCheckTime = 0
+    local StuckCount = 0
+    local SideStepUntil = 0
+    local SideStepPos = nil
+    local SideStepDir = 1
+    local LastJumpTime = 0
+
+    local function GetCharacter()
+        return Player.Character
+    end
+
+    local function GetHRP()
+        local Char = GetCharacter()
+        return Char and Char:FindFirstChild("HumanoidRootPart")
+    end
+
+    -- ==========================================
+    -- AREA-WISE & ATTACKABILITY TARGET ENGINE
+    -- ==========================================
+    local function GetMobRoot(Mob)
+        if not (Mob and Mob.Parent) then return nil end
+        return Mob:FindFirstChild("HumanoidRootPart") or Mob.PrimaryPart
+    end
+
+    local function GetMobHP(Mob)
+        local hpAttr = Mob:GetAttribute("HP")
+        if hpAttr ~= nil then return tonumber(hpAttr) or 0 end
+        local hum = Mob:FindFirstChildOfClass("Humanoid")
+        return hum and hum.Health or nil
+    end
+
+    local function GetMobRoomIndex(Mob)
+        for _, attr in ipairs({"Room", "RoomIndex", "RoomNumber", "Area", "AreaIndex", "Zone", "Section", "Stage", "Wave"}) do
+            local v = Mob:GetAttribute(attr)
+            if tonumber(v) then return tonumber(v) end
+        end
+        return nil
+    end
+
+    local function IsMobExplicitlyLocked(Mob)
+        if Mob:FindFirstChildOfClass("ForceField") then return true end
+        for _, attr in ipairs({"Invulnerable", "Immune", "Untargetable", "Locked", "IsLocked", "Invincible", "Untouchable"}) do
+            if Mob:GetAttribute(attr) == true then return true end
+        end
+        for _, attr in ipairs({"Attackable", "CanTakeDamage", "Targetable", "Damageable"}) do
+            if Mob:GetAttribute(attr) == false then return true end
+        end
+        return false
+    end
+
+    local function IsMobValidTarget(Mob, IgnoreCooldown)
+        if not (Mob and Mob.Parent) then return false end
+        if Mob.Name == "TargetDummy" then return false end
+
+        local Owner = Mob:GetAttribute("Owner")
+        if Owner ~= nil and Owner ~= "" then return false end
+
+        local MobRoot = GetMobRoot(Mob)
+        if not MobRoot then return false end
+
+        local HP = GetMobHP(Mob)
+        if HP ~= nil and HP <= 0 then return false end
+
+        if IsMobExplicitlyLocked(Mob) then return false end
+
+        if not IgnoreCooldown then
+            local cd = UnattackableUntil[Mob]
+            if cd and os.clock() < cd then return false end
+        end
+
+        return true
+    end
+
+    local function CollectValidMobs(IgnoreCooldown)
+        local MobsFolder = workspace:FindFirstChild("Mobs")
+        local List = {}
+        if not MobsFolder then return List end
+
+        local Now = os.clock()
+        for m, exp in pairs(UnattackableUntil) do
+            if (not m or not m.Parent) or Now >= exp then
+                UnattackableUntil[m] = nil
+            end
+        end
+
+        for _, Mob in ipairs(MobsFolder:GetChildren()) do
+            if IsMobValidTarget(Mob, IgnoreCooldown) then
+                local mRoot = GetMobRoot(Mob)
+                if mRoot then
+                    table.insert(List, {
+                        Mob = Mob,
+                        Root = mRoot,
+                        Pos = mRoot.Position,
+                        Room = GetMobRoomIndex(Mob),
+                    })
+                end
+            end
+        end
+        return List
+    end
+
+    local function IsAnyCombatAuraActive()
+        local Flags = Rayfield and Rayfield.Flags
+        if type(Flags) ~= "table" then return true end
+        for _, flagName in ipairs({"KillAura", "PetKillAura", "SkillAura", "AutoSkillSpam"}) do
+            local obj = Flags[flagName]
+            if type(obj) == "table" and obj.CurrentValue == true then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function PickBestMobInArea(Root)
+        local AllMobs = CollectValidMobs(false)
+        if #AllMobs == 0 then
+            AllMobs = CollectValidMobs(true)
+            if #AllMobs == 0 then
+                CurrentTargetMob = nil
+                ActiveAreaAnchor = nil
+                return nil
+            end
+        end
+
+        if CurrentTargetMob and IsMobValidTarget(CurrentTargetMob, false) then
+            if GetMobRoot(CurrentTargetMob) then
+                return CurrentTargetMob
+            end
+        end
+        CurrentTargetMob = nil
+
+        local LowestRoom = math.huge
+        for _, entry in ipairs(AllMobs) do
+            if entry.Room and entry.Room < LowestRoom then
+                LowestRoom = entry.Room
+            end
+        end
+
+        local Pool = AllMobs
+        if LowestRoom < math.huge then
+            local roomPool = {}
+            for _, entry in ipairs(AllMobs) do
+                if entry.Room == LowestRoom then
+                    table.insert(roomPool, entry)
+                end
+            end
+            if #roomPool > 0 then Pool = roomPool end
+        end
+
+        local CandidatePool = Pool
+        if ActiveAreaAnchor then
+            local InArea = {}
+            local Queue = {}
+            for i, entry in ipairs(Pool) do
+                local d = (entry.Pos - ActiveAreaAnchor).Magnitude
+                local dy = math.abs(entry.Pos.Y - ActiveAreaAnchor.Y)
+                if d <= AREA_ANCHOR_RADIUS and dy <= 40 then
+                    InArea[i] = true
+                    table.insert(Queue, entry)
+                end
+            end
+
+            local head = 1
+            while head <= #Queue do
+                local cur = Queue[head]
+                head += 1
+                for i, other in ipairs(Pool) do
+                    if not InArea[i] then
+                        local d = (other.Pos - cur.Pos).Magnitude
+                        local dy = math.abs(other.Pos.Y - cur.Pos.Y)
+                        if d <= AREA_LINK_RADIUS and dy <= 30 then
+                            InArea[i] = true
+                            table.insert(Queue, other)
+                        end
+                    end
+                end
+            end
+
+            if #Queue > 0 then
+                CandidatePool = Queue
+            else
+                ActiveAreaAnchor = nil
+            end
+        end
+
+        local BestEntry = nil
+        local BestDist = math.huge
+        local RefPos = ActiveAreaAnchor or Root.Position
+
+        for _, entry in ipairs(CandidatePool) do
+            local dist = (entry.Pos - RefPos).Magnitude
+            if dist < BestDist then
+                BestDist = dist
+                BestEntry = entry
+            end
+        end
+
+        if BestEntry then
+            CurrentTargetMob = BestEntry.Mob
+            ActiveAreaAnchor = BestEntry.Pos
+            TargetTrackedHP = GetMobHP(BestEntry.Mob)
+            TargetLastDamageTime = os.clock()
+            StuckCount = 0
+            ForceRecompute = true
+            return BestEntry.Mob
+        end
+
+        return nil
+    end
+
+    -- ==========================================
+    -- GROUND PATHFINDING & OBSTACLE HELPERS
+    -- ==========================================
+    local function ClearActivePath()
+        if PathBlockedConn then
+            PathBlockedConn:Disconnect()
+            PathBlockedConn = nil
+        end
+        if ActivePath then
+            pcall(function() ActivePath:Destroy() end)
+            ActivePath = nil
+        end
+        table.clear(CurrentWaypoints)
+        WaypointIndex = 1
+        LastPathTargetPos = nil
+        LastPathMob = nil
+    end
+
+    local function HasClearGroundLine(Char, FromPos, ToPos)
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local ignore = {Char}
+        local mobsFolder = workspace:FindFirstChild("Mobs")
+        if mobsFolder then table.insert(ignore, mobsFolder) end
+        params.FilterDescendantsInstances = ignore
+
+        local dir = ToPos - FromPos
+        local hit = workspace:Raycast(FromPos, dir, params)
+        return hit == nil
+    end
+
+    local function CheckLowObstacleAhead(Char, Root, MoveDir)
+        if MoveDir.Magnitude < 0.1 then return false end
+        local flatDir = Vector3.new(MoveDir.X, 0, MoveDir.Z)
+        if flatDir.Magnitude < 0.1 then return false end
+        flatDir = flatDir.Unit
+
+        local params = RaycastParams.new()
+        params.FilterType = Enum.RaycastFilterType.Exclude
+        local ignore = {Char}
+        local mobsFolder = workspace:FindFirstChild("Mobs")
+        if mobsFolder then table.insert(ignore, mobsFolder) end
+        params.FilterDescendantsInstances = ignore
+
+        local lowHit = workspace:Raycast(Root.Position - Vector3.new(0, 1.3, 0), flatDir * 4.2, params)
+        if not lowHit then return false end
+        local highHit = workspace:Raycast(Root.Position + Vector3.new(0, 2.6, 0), flatDir * 4.2, params)
+        return (highHit == nil) -- Low ledge/step ahead that can be jumped over
+    end
+
+    local function ComputeGroundPath(CurrentRun, StartPos, GoalPos, TargetMob)
+        if IsComputingPath then return end
+        IsComputingPath = true
+
+        local path = PathfindingService:CreatePath({
+            AgentRadius = 2.4,
+            AgentHeight = 5.5,
+            AgentCanJump = true,
+            AgentCanClimb = false,
+            WaypointSpacing = 5,
+        })
+
+        local ok = pcall(function()
+            path:ComputeAsync(StartPos, GoalPos)
+        end)
+
+        IsComputingPath = false
+
+        if not AutoMobs or RunId ~= CurrentRun then
+            pcall(function() path:Destroy() end)
+            return
+        end
+
+        if ok and path.Status == Enum.PathStatus.Success then
+            local wps = path:GetWaypoints()
+            if #wps >= 2 then
+                ClearActivePath()
+                ActivePath = path
+                CurrentWaypoints = wps
+                LastPathTargetPos = GoalPos
+                LastPathMob = TargetMob
+                LastPathTime = os.clock()
+                ForceRecompute = false
+
+                -- Pick first waypoint safely ahead of current position (prevents backward jitter at high speed)
+                local Root = GetHRP()
+                local reachDist = math.clamp(WalkSpeed * 0.065, 3.2, 8.5)
+                WaypointIndex = 2
+                if Root then
+                    for i = 2, #wps do
+                        local p = wps[i].Position
+                        local hDist = Vector3.new(p.X - Root.Position.X, 0, p.Z - Root.Position.Z).Magnitude
+                        if hDist > reachDist or wps[i].Action == Enum.PathWaypointAction.Jump then
+                            WaypointIndex = i
+                            break
+                        end
+                    end
+                end
+
+                PathBlockedConn = path.Blocked:Connect(function(blockedIdx)
+                    if blockedIdx >= WaypointIndex then
+                        ForceRecompute = true
+                    end
+                end)
+                return
+            end
+        end
+
+        -- Path failed or incomplete
+        pcall(function() path:Destroy() end)
+        LastPathTime = os.clock()
+        ForceRecompute = false
+    end
+
+    local function StopAutoMobs()
+        AutoMobs = false
+        _G.SidAutoMobsFlying = false
+        CurrentTargetMob = nil
+        ActiveAreaAnchor = nil
+        table.clear(UnattackableUntil)
+        RunId += 1
+
+        if MovementConnection then
+            MovementConnection:Disconnect()
+            MovementConnection = nil
+        end
+
+        ClearActivePath()
+
+        local Char = GetCharacter()
+        local Root = Char and Char:FindFirstChild("HumanoidRootPart")
+        local Hum = Char and Char:FindFirstChildOfClass("Humanoid")
+        if Hum then
+            if SavedWalkSpeed then
+                pcall(function() Hum.WalkSpeed = SavedWalkSpeed end)
+                SavedWalkSpeed = nil
+            end
+            if Root then
+                pcall(function() Hum:MoveTo(Root.Position) end)
+            end
+        end
+    end
+
+    local function StartAutoMobs()
+        StopAutoMobs()
+
+        RunId += 1
+        local CurrentRun = RunId
+        AutoMobs = true
+
+        local Char0 = GetCharacter()
+        local Root0 = Char0 and Char0:FindFirstChild("HumanoidRootPart")
+        local Hum0 = Char0 and Char0:FindFirstChildOfClass("Humanoid")
+        if Root0 then
+            ActiveAreaAnchor = Root0.Position
+            LastStuckCheckPos = Root0.Position
+            LastStuckCheckTime = os.clock()
+        end
+        if Hum0 then
+            SavedWalkSpeed = Hum0.WalkSpeed
+        end
+
+        -- Background Pathfinding Worker (Non-blocking)
+        task.spawn(function()
+            while AutoMobs and RunId == CurrentRun do
+                local Char = GetCharacter()
+                local Root = Char and Char:FindFirstChild("HumanoidRootPart")
+                local Hum = Char and Char:FindFirstChildOfClass("Humanoid")
+                local Mob = CurrentTargetMob
+                local MobRoot = Mob and GetMobRoot(Mob)
+
+                if Root and Hum and Hum.Health > 0 and MobRoot then
+                    local hDist = Vector3.new(MobRoot.Position.X - Root.Position.X, 0, MobRoot.Position.Z - Root.Position.Z).Magnitude
+                    if hDist > StopDistance then
+                        local now = os.clock()
+                        local needNew = ForceRecompute
+                            or (#CurrentWaypoints == 0)
+                            or (LastPathMob ~= Mob)
+                            or (not LastPathTargetPos)
+                            or ((MobRoot.Position - LastPathTargetPos).Magnitude > 8)
+                            or ((now - LastPathTime) >= 0.55)
+
+                        if needNew and not IsComputingPath then
+                            ComputeGroundPath(CurrentRun, Root.Position, MobRoot.Position, Mob)
+                        end
+                    end
+                end
+                task.wait(0.12)
+            end
+        end)
+
+        -- Main Ground Walk Loop
+        MovementConnection = RunService.Heartbeat:Connect(function()
+            if not AutoMobs or RunId ~= CurrentRun then return end
+
+            pcall(function()
+                local Char = GetCharacter()
+                local Root = Char and Char:FindFirstChild("HumanoidRootPart")
+                local Hum = Char and Char:FindFirstChildOfClass("Humanoid")
+
+                if not Root or not Hum or Hum.Health <= 0 then
+                    return
+                end
+
+                if SavedWalkSpeed == nil then
+                    SavedWalkSpeed = Hum.WalkSpeed
+                end
+
+                local Mob = PickBestMobInArea(Root)
+                if not Mob then
+                    ClearActivePath()
+                    if SavedWalkSpeed and Hum.WalkSpeed ~= SavedWalkSpeed then
+                        Hum.WalkSpeed = SavedWalkSpeed
+                    end
+                    return
+                end
+
+                local MobRoot = GetMobRoot(Mob)
+                if not MobRoot then
+                    CurrentTargetMob = nil
+                    return
+                end
+
+                -- Enforce User's Custom Ground Walk Speed
+                if Hum.WalkSpeed ~= WalkSpeed then
+                    Hum.WalkSpeed = WalkSpeed
+                end
+                if Hum.Sit then Hum.Sit = false end
+
+                local Now = os.clock()
+                local HorizDist = Vector3.new(MobRoot.Position.X - Root.Position.X, 0, MobRoot.Position.Z - Root.Position.Z).Magnitude
+                local VertDist = math.abs(MobRoot.Position.Y - Root.Position.Y)
+
+                -- Reached mob combat distance -> Stand on ground & attack
+                if HorizDist <= StopDistance and VertDist <= 18 then
+                    Hum:MoveTo(Root.Position)
+                    LastStuckCheckPos = Root.Position
+                    LastStuckCheckTime = Now
+                    StuckCount = 0
+
+                    local curHP = GetMobHP(Mob)
+                    if curHP ~= nil then
+                        if TargetTrackedHP == nil or curHP < TargetTrackedHP then
+                            TargetTrackedHP = curHP
+                            TargetLastDamageTime = Now
+                        elseif IsAnyCombatAuraActive() and (Now - TargetLastDamageTime) >= UNATTACKABLE_TIMEOUT then
+                            local allValid = CollectValidMobs(false)
+                            local hasOtherAreaMob = false
+                            for _, entry in ipairs(allValid) do
+                                if entry.Mob ~= Mob and (entry.Pos - MobRoot.Position).Magnitude > 25 then
+                                    hasOtherAreaMob = true
+                                    break
+                                end
+                            end
+
+                            if hasOtherAreaMob then
+                                UnattackableUntil[Mob] = Now + UNATTACKABLE_COOLDOWN
+                                CurrentTargetMob = nil
+                                ActiveAreaAnchor = nil
+                                ClearActivePath()
+                            else
+                                TargetLastDamageTime = Now
+                            end
+                        end
+                    end
+                    return
+                end
+
+                TargetLastDamageTime = Now
+
+                -- Brief Side-Step Recovery if stuck on a corner
+                if Now < SideStepUntil and SideStepPos then
+                    Hum:MoveTo(SideStepPos)
+                    return
+                end
+
+                -- Follow Computed Path Waypoints Smoothly
+                local reachDist = math.clamp(WalkSpeed * 0.075, 3.5, 10.5)
+                local moveTarget = nil
+
+                if #CurrentWaypoints >= 2 and WaypointIndex <= #CurrentWaypoints then
+                    while WaypointIndex < #CurrentWaypoints do
+                        local wpPos = CurrentWaypoints[WaypointIndex].Position
+                        local wpHDist = Vector3.new(wpPos.X - Root.Position.X, 0, wpPos.Z - Root.Position.Z).Magnitude
+                        local wpYDist = math.abs(wpPos.Y - Root.Position.Y)
+                        if wpHDist <= reachDist and wpYDist <= 6 then
+                            WaypointIndex += 1
+                        else
+                            break
+                        end
+                    end
+
+                    local activeWp = CurrentWaypoints[WaypointIndex]
+                    if activeWp then
+                        moveTarget = activeWp.Position
+                        if activeWp.Action == Enum.PathWaypointAction.Jump and (Now - LastJumpTime) > 0.45 then
+                            Hum.Jump = true
+                            LastJumpTime = Now
+                        end
+                    end
+                elseif HasClearGroundLine(Char, Root.Position, MobRoot.Position) then
+                    moveTarget = MobRoot.Position
+                else
+                    ForceRecompute = true
+                    moveTarget = MobRoot.Position
+                end
+
+                if moveTarget then
+                    Hum:MoveTo(moveTarget)
+
+                    -- Auto-jump over low steps/ledges while walking
+                    if (Now - LastJumpTime) > 0.5 and CheckLowObstacleAhead(Char, Root, moveTarget - Root.Position) then
+                        Hum.Jump = true
+                        LastJumpTime = Now
+                    end
+                end
+
+                -- Anti-Stuck Detector (Triggers Jump + Side-Step + Path Recompute)
+                if not LastStuckCheckPos then
+                    LastStuckCheckPos = Root.Position
+                    LastStuckCheckTime = Now
+                elseif (Now - LastStuckCheckTime) >= 0.65 then
+                    local moved = Vector3.new(Root.Position.X - LastStuckCheckPos.X, 0, Root.Position.Z - LastStuckCheckPos.Z).Magnitude
+                    LastStuckCheckPos = Root.Position
+                    LastStuckCheckTime = Now
+
+                    if moved < 1.8 then
+                        StuckCount += 1
+                        Hum.Jump = true
+                        LastJumpTime = Now
+                        ForceRecompute = true
+
+                        if StuckCount >= 2 then
+                            SideStepDir = -SideStepDir
+                            SideStepPos = Root.Position + (Root.CFrame.RightVector * (SideStepDir * 7)) - (Root.CFrame.LookVector * 3)
+                            SideStepUntil = Now + 0.35
+                        end
+
+                        -- If mob is unreachable (e.g. behind locked gate), switch target temporarily
+                        if StuckCount >= 4 then
+                            local allValid = CollectValidMobs(false)
+                            if #allValid > 1 then
+                                UnattackableUntil[Mob] = Now + UNATTACKABLE_COOLDOWN
+                                CurrentTargetMob = nil
+                                ActiveAreaAnchor = nil
+                                ClearActivePath()
+                            end
+                            StuckCount = 0
+                        end
+                    else
+                        StuckCount = 0
+                    end
+                end
+            end)
+        end)
+    end
+
+    -- ==========================================
+    -- UI CONTROLS ON UTILITYTAB
+    -- ==========================================
+    UtilityTab:CreateToggle({
+        Name = "Auto Mobs (Ground Walk)",
+        CurrentValue = false,
+        Flag = "AutoMobsTogglle",
+        Callback = function(Value)
+            if Value then
+                StartAutoMobs()
+            else
+                StopAutoMobs()
+            end
+        end
+    })
+
+    UtilityTab:CreateSlider({
+        Name = "Auto Mobs Walk Speed",
+        Range = {16, 300},
+        Increment = 1,
+        Suffix = "Speed",
+        CurrentValue = 65,
+        Flag = "AutoMobsWalkSpeeed",
+        Callback = function(Value)
+            WalkSpeed = Value
+        end
+    })
+
+    UtilityTab:CreateSlider({
+        Name = "Mob Stop Distance",
+        Range = {4, 30},
+        Increment = 1,
+        Suffix = "Studs",
+        CurrentValue = 10,
+        Flag = "AutoMobsStopDista",
+        Callback = function(Value)
+            StopDistance = Value
+        end
+    })
+
+    Player.CharacterAdded:Connect(function()
+        SavedWalkSpeed = nil
+        CurrentTargetMob = nil
+        ActiveAreaAnchor = nil
+        table.clear(UnattackableUntil)
+        ClearActivePath()
+
+        if AutoMobs then
+            task.wait(0.6)
+            if AutoMobs then
+                StartAutoMobs()
+            end
+        end
+    end)
+end
+
 --====================================================
 -- DUNGEON HEROES | AUTO SKILL AURA + SELECTIVE SPAM (FIXED)
 -- Detects Equipped Skills BEFORE Creating Dropdown
