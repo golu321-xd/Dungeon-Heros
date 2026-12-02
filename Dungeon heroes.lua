@@ -7173,11 +7173,11 @@ end,
 UtilityTab:CreateSection("Tween Mobs")
 
 --====================================================
--- DUNGEON HEROES | AUTO MOBS V2 (PATHFIND WALK + PLATFORM FLY)
--- * Fly Mode: Platform Smooth Glide (Locked 150) + Fly Height Slider
---   + Real Standing Stance (No Statue) + Auto Drop When No Mobs + Auto Noclip
--- * Walk Mode: Real Pathfinding + Real Walk Animation (No Sliding / No Wall Stuck)
---   + Max 500 Speed (No Auto Noclip)
+-- DUNGEON HEROES | AUTO MOBS V3 (REAL WALK + PERFECT PLATFORM FLY)
+-- * Fly Mode: Unchanged (Platform Smooth Glide, Fixed 150, Height Slider, Auto Drop, Auto Noclip)
+-- * Walk Mode: 100% Real Walking Animation (Zero Slide, Zero CFrame Push)
+--   + Line-of-Sight Direct Run + Forward-Only Pathfinding (Never Goes Backwards)
+--   + Max 500 Speed Locked Against WalkspeedManager (No Auto Noclip)
 -- * Separate Noclip Toggle: Default OFF, NO Flag
 --====================================================
 do
@@ -7197,7 +7197,7 @@ do
     local AutoMobsEnabled = false
     local AutoMobsMode    = "Walk" -- "Walk" | "Fly"
     local WalkSpeedValue  = 80
-    local FlyHeightValue  = 12     -- Mob ke upar kitne studs rehna hai
+    local FlyHeightValue  = 12
     local ManualNoclip    = false
 
     local FlyPos = nil
@@ -7205,24 +7205,29 @@ do
     local FlyPlatform = nil
     local WasNoclipActive = false
     local SavedCollide = {}
+
+    -- Walk State
     local DefaultWalkSpeed = nil
+    local WalkMovingNow = false
+    local SettingWS = false
+    local WSConn = nil
 
     -- Pathfinding State (Walk Mode)
     local CurrentWaypoints = {}
     local CurrentWpIndex = 1
     local PathTargetMob = nil
     local LastPathTargetPos = nil
-    local LastPathTime = 0
     local IsComputingPath = false
     local LastStuckCheckPos = nil
     local LastStuckCheckTime = 0
 
-    local WallRayParams = RaycastParams.new()
-    WallRayParams.FilterType = Enum.RaycastFilterType.Exclude
-    WallRayParams.IgnoreWater = true
+    local LOSRayParams = RaycastParams.new()
+    LOSRayParams.FilterType = Enum.RaycastFilterType.Exclude
+    LOSRayParams.IgnoreWater = true
+    LOSRayParams.RespectCanCollide = true
 
     -- ==========================================
-    -- PLATFORM HELPER (FLY MODE)
+    -- PLATFORM HELPER (FLY MODE - UNCHANGED)
     -- ==========================================
     local function GetOrCreatePlatform()
         if FlyPlatform and FlyPlatform.Parent then
@@ -7268,7 +7273,6 @@ do
     -- NOCLIP & COLLISION HELPERS
     -- ==========================================
     local function IsNoclipActive()
-        -- Fly mode me sirf tab Auto-Noclip ON rahega jab mob active ho (no mobs par drop safely)
         return ManualNoclip or (AutoMobsEnabled and AutoMobsMode == "Fly" and FlyActiveNow)
     end
 
@@ -7295,6 +7299,36 @@ do
         CurrentWpIndex = 1
         PathTargetMob = nil
         LastPathTargetPos = nil
+        LastStuckCheckPos = nil
+    end
+
+    -- Locks Humanoid.WalkSpeed cleanly so WalkspeedManager doesn't reset it while walking
+    local function EnsureWalkSpeedLock(hum)
+        if not hum then return end
+        if WSConn then return end
+        WSConn = hum:GetPropertyChangedSignal("WalkSpeed"):Connect(function()
+            if AutoMobsEnabled and AutoMobsMode == "Walk" and WalkMovingNow and not SettingWS then
+                local targetSpeed = math.clamp(WalkSpeedValue, 16, MAX_WALK_SPEED)
+                if math.abs(hum.WalkSpeed - targetSpeed) > 0.5 then
+                    SettingWS = true
+                    hum.WalkSpeed = targetSpeed
+                    SettingWS = false
+                end
+            end
+        end)
+    end
+
+    local function StopWalkingCleanly(hum)
+        WalkMovingNow = false
+        if hum then
+            hum:Move(Vector3.zero, false)
+            if DefaultWalkSpeed then
+                SettingWS = true
+                hum.WalkSpeed = DefaultWalkSpeed
+                SettingWS = false
+                DefaultWalkSpeed = nil
+            end
+        end
     end
 
     local function ReleaseFlyToGround()
@@ -7316,14 +7350,7 @@ do
         ClearWalkPath()
         local char = LP.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
-        if hum and hrp then
-            hum:MoveTo(hrp.Position)
-            if DefaultWalkSpeed then
-                hum.WalkSpeed = DefaultWalkSpeed
-                DefaultWalkSpeed = nil
-            end
-        end
+        StopWalkingCleanly(hum)
     end
 
     -- ==========================================
@@ -7366,12 +7393,59 @@ do
     end
 
     -- ==========================================
-    -- ASYNC PATHFINDING (FOR REAL WALKING AROUND WALLS)
+    -- LINE-OF-SIGHT & FORWARD-ONLY PATHFINDING
     -- ==========================================
+    local function HasClearLineOfSight(char, fromPos, toPos)
+        if math.abs(toPos.Y - fromPos.Y) > 6 then
+            return false
+        end
+        local mobsFolder = workspace:FindFirstChild("Mobs")
+        LOSRayParams.FilterDescendantsInstances = mobsFolder and { char, mobsFolder } or { char }
+
+        local vec = toPos - fromPos
+        if vec.Magnitude < 2 then return true end
+
+        -- Check at knee height and chest height so low fences/walls aren't missed
+        local hit1 = workspace:Raycast(fromPos + Vector3.new(0, 0.5, 0), vec, LOSRayParams)
+        if hit1 then return false end
+        local hit2 = workspace:Raycast(fromPos + Vector3.new(0, 2.2, 0), vec, LOSRayParams)
+        if hit2 then return false end
+
+        return true
+    end
+
+    -- Picks strictly the next waypoint AHEAD of the player's live position (NEVER backwards)
+    local function PickForwardWaypointIndex(wps, livePos)
+        if #wps < 2 then return #wps end
+
+        local closestIdx = 2
+        local closestDist = math.huge
+        for i = 2, #wps do
+            local wpPos = wps[i].Position
+            local d = Vector3.new(wpPos.X - livePos.X, 0, wpPos.Z - livePos.Z).Magnitude
+            if d < closestDist then
+                closestDist = d
+                closestIdx = i
+            end
+        end
+
+        -- If player already passed closestIdx, jump straight to closestIdx + 1
+        if closestIdx < #wps then
+            local pCurr = wps[closestIdx].Position
+            local pNext = wps[closestIdx + 1].Position
+            local seg = Vector3.new(pNext.X - pCurr.X, 0, pNext.Z - pCurr.Z)
+            local toCurr = Vector3.new(pCurr.X - livePos.X, 0, pCurr.Z - livePos.Z)
+            if toCurr.Magnitude <= 4.5 or (seg.Magnitude > 0.01 and toCurr:Dot(seg) <= 0) then
+                return closestIdx + 1
+            end
+        end
+
+        return closestIdx
+    end
+
     local function RequestPathAsync(startPos, targetMob, goalPos)
         if IsComputingPath then return end
         IsComputingPath = true
-        LastPathTime = os.clock()
         PathTargetMob = targetMob
         LastPathTargetPos = goalPos
 
@@ -7382,17 +7456,19 @@ do
                     AgentHeight = 5,
                     AgentCanJump = true,
                     AgentCanClimb = true,
-                    WaypointSpacing = 4,
+                    WaypointSpacing = 6,
                 })
                 p:ComputeAsync(startPos, goalPos)
                 return p
             end)
 
-            if ok and path and path.Status == Enum.PathStatus.Success then
+            if ok and path and path.Status == Enum.PathStatus.Success and AutoMobsEnabled and AutoMobsMode == "Walk" then
                 local wps = path:GetWaypoints()
-                if #wps >= 2 then
+                local char = LP.Character
+                local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                if #wps >= 2 and hrp then
                     CurrentWaypoints = wps
-                    CurrentWpIndex = 2 -- 1st waypoint is startPos
+                    CurrentWpIndex = PickForwardWaypointIndex(wps, hrp.Position)
                 else
                     table.clear(CurrentWaypoints)
                     CurrentWpIndex = 1
@@ -7441,6 +7517,7 @@ do
         if not (hrp and hum) or hum.Health <= 0 then
             ReleaseFlyToGround()
             ClearWalkPath()
+            WalkMovingNow = false
             return
         end
 
@@ -7448,18 +7525,21 @@ do
         local targetMob, mobPos = GetNearestMob(hrp.Position)
 
         -- ======================================
-        -- FLY MODE (PLATFORM GLIDE + REAL STANCE + AUTO DROP)
+        -- FLY MODE (UNCHANGED - PERFECT PLATFORM GLIDE)
         -- ======================================
         if AutoMobsMode == "Fly" then
+            if WalkMovingNow then
+                StopWalkingCleanly(hum)
+                ClearWalkPath()
+            end
+
             if not mobPos then
-                -- Mobs khatam -> platform hatao aur player ko ground par neeche utarne do!
                 if FlyActiveNow or FlyPos ~= nil then
                     ReleaseFlyToGround()
                 end
                 return
             end
 
-            -- Keep player real (NO statue / NO PlatformStand!)
             if hum.PlatformStand then
                 hum.PlatformStand = false
             end
@@ -7475,17 +7555,14 @@ do
             local dist = diff.Magnitude
 
             if dist > 0.75 then
-                -- Permanent 150 fixed speed smooth glide
                 local step = math.min(FLY_FIXED_SPEED * dt, dist)
                 FlyPos = FlyPos + (diff.Unit * step)
             else
                 FlyPos = goalPos
             end
 
-            -- Place platform right under player's feet so Humanoid stays in real Running/Idle state
             ShowPlatformUnder(FlyPos, char, hum, hrp)
 
-            -- Keep character upright facing mob (no sideways tilting, no stiff statue)
             local lookTarget = Vector3.new(mobPos.X, FlyPos.Y, mobPos.Z)
             if (lookTarget - FlyPos).Magnitude > 0.25 then
                 hrp.CFrame = CFrame.lookAt(FlyPos, lookTarget)
@@ -7497,27 +7574,24 @@ do
             hrp.AssemblyLinearVelocity = Vector3.zero
             hrp.AssemblyAngularVelocity = Vector3.zero
 
-            -- Prevent Freefall flailing animation while standing on platform
             if hum:GetState() == Enum.HumanoidStateType.Freefall then
                 hum:ChangeState(Enum.HumanoidStateType.Running)
             end
 
         -- ======================================
-        -- WALK MODE (REAL PATHFINDING + REAL WALK ANIMATION + MAX 500)
+        -- WALK MODE (100% REAL WALK, ZERO SLIDE, NEVER GOES BACKWARDS)
         -- ======================================
         else
             if FlyActiveNow or FlyPos ~= nil then
                 ReleaseFlyToGround()
             end
 
+            EnsureWalkSpeedLock(hum)
+
             if not mobPos then
-                if #CurrentWaypoints > 0 then
+                if WalkMovingNow or #CurrentWaypoints > 0 then
                     ClearWalkPath()
-                    hum:MoveTo(hrp.Position)
-                end
-                if DefaultWalkSpeed then
-                    hum.WalkSpeed = DefaultWalkSpeed
-                    DefaultWalkSpeed = nil
+                    StopWalkingCleanly(hum)
                 end
                 return
             end
@@ -7526,101 +7600,103 @@ do
             local flatDistToMob = Vector3.new(mobPos.X - curPos.X, 0, mobPos.Z - curPos.Z).Magnitude
 
             if flatDistToMob <= WALK_STOP_DIST and math.abs(mobPos.Y - curPos.Y) < 10 then
-                -- Stop cleanly right next to mob
-                hum:MoveTo(curPos)
+                -- Reached mob: stop walking cleanly (no jitter)
+                if WalkMovingNow then
+                    StopWalkingCleanly(hum)
+                end
                 return
             end
 
-            -- Recompute Pathfinding when target changes, moves far, or every 0.4s
-            local now = os.clock()
-            local needPath = (PathTargetMob ~= targetMob)
-                or (not LastPathTargetPos)
-                or ((mobPos - LastPathTargetPos).Magnitude > 7)
-                or (CurrentWpIndex > #CurrentWaypoints)
-                or ((now - LastPathTime) > 0.45)
-
-            if needPath and flatDistToMob > 8 then
-                RequestPathAsync(curPos, targetMob, mobPos)
+            -- Save natural walkspeed safely once
+            if not DefaultWalkSpeed then
+                DefaultWalkSpeed = (hum.WalkSpeed >= 12 and hum.WalkSpeed <= 45) and hum.WalkSpeed or 16
             end
 
-            -- Anti-stuck watchdog (jump + force repath if stuck on corner/obstacle)
+            -- Keep character upright with real running animation & natural rotation
+            hum.PlatformStand = false
+            hum.AutoRotate = true
+
+            local targetSpeed = math.clamp(WalkSpeedValue, 16, MAX_WALK_SPEED)
+            WalkMovingNow = true
+            if math.abs(hum.WalkSpeed - targetSpeed) > 0.5 then
+                SettingWS = true
+                hum.WalkSpeed = targetSpeed
+                SettingWS = false
+            end
+
+            local moveTargetPos = mobPos
+            local needJump = false
+
+            -- 1. If clear Line-of-Sight to mob: run STRAIGHT forward (zero pathfinding backtrack!)
+            if HasClearLineOfSight(char, curPos, mobPos) then
+                if #CurrentWaypoints > 0 then
+                    table.clear(CurrentWaypoints)
+                    CurrentWpIndex = 1
+                end
+                moveTargetPos = mobPos
+            else
+                -- 2. Wall / corner / stairs in the way: use forward-only Pathfinding
+                local needPath = (PathTargetMob ~= targetMob)
+                    or (not LastPathTargetPos)
+                    or ((mobPos - LastPathTargetPos).Magnitude > 14)
+                    or (#CurrentWaypoints == 0)
+                    or (CurrentWpIndex > #CurrentWaypoints)
+
+                if needPath then
+                    RequestPathAsync(curPos, targetMob, mobPos)
+                end
+
+                if #CurrentWaypoints > 0 and CurrentWpIndex <= #CurrentWaypoints then
+                    local reachRadius = math.clamp(targetSpeed * dt + 4, 4.5, 16)
+
+                    -- Advance past reached OR already-passed waypoints (prevents turning backwards)
+                    while CurrentWpIndex < #CurrentWaypoints do
+                        local wp = CurrentWaypoints[CurrentWpIndex]
+                        local nextWp = CurrentWaypoints[CurrentWpIndex + 1]
+                        local toWp = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z)
+                        local seg = Vector3.new(nextWp.Position.X - wp.Position.X, 0, nextWp.Position.Z - wp.Position.Z)
+
+                        if toWp.Magnitude <= reachRadius or (seg.Magnitude > 0.01 and toWp:Dot(seg) <= 0) then
+                            if wp.Action == Enum.PathWaypointAction.Jump then
+                                needJump = true
+                            end
+                            CurrentWpIndex += 1
+                        else
+                            break
+                        end
+                    end
+
+                    local activeWp = CurrentWaypoints[CurrentWpIndex]
+                    if activeWp then
+                        moveTargetPos = activeWp.Position
+                        if activeWp.Action == Enum.PathWaypointAction.Jump then
+                            needJump = true
+                        end
+                    end
+                end
+            end
+
+            -- 3. Anti-stuck watchdog (jump + fresh path if truly blocked on a corner)
+            local now = os.clock()
             if not LastStuckCheckPos then
                 LastStuckCheckPos = curPos
                 LastStuckCheckTime = now
-            elseif (now - LastStuckCheckTime) >= 0.55 then
-                if (curPos - LastStuckCheckPos).Magnitude < 1.8 then
-                    hum.Jump = true
+            elseif (now - LastStuckCheckTime) >= 0.5 then
+                if (curPos - LastStuckCheckPos).Magnitude < 2 then
+                    needJump = true
                     RequestPathAsync(curPos, targetMob, mobPos)
                 end
                 LastStuckCheckPos = curPos
                 LastStuckCheckTime = now
             end
 
-            -- Pick active waypoint along the computed path
-            local targetSpeed = math.clamp(WalkSpeedValue, 16, MAX_WALK_SPEED)
-            local wpPos = mobPos
-            local wpJump = false
-
-            if #CurrentWaypoints > 0 and CurrentWpIndex <= #CurrentWaypoints then
-                -- Advance through waypoints already reached (scaled for high walk speed)
-                local reachRadius = math.clamp(targetSpeed * dt + 3.5, 4, 14)
-                while CurrentWpIndex < #CurrentWaypoints do
-                    local wp = CurrentWaypoints[CurrentWpIndex]
-                    local dFlat = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z).Magnitude
-                    if dFlat <= reachRadius then
-                        if wp.Action == Enum.PathWaypointAction.Jump then
-                            hum.Jump = true
-                        end
-                        CurrentWpIndex += 1
-                    else
-                        break
-                    end
-                end
-                local activeWp = CurrentWaypoints[CurrentWpIndex]
-                if activeWp then
-                    wpPos = activeWp.Position
-                    wpJump = (activeWp.Action == Enum.PathWaypointAction.Jump)
-                end
+            -- 4. Pure Native Roblox Walking (100% real leg animation, ZERO CFrame sliding!)
+            local flatDir = Vector3.new(moveTargetPos.X - curPos.X, 0, moveTargetPos.Z - curPos.Z)
+            if flatDir.Magnitude > 0.1 then
+                hum:Move(flatDir.Unit, false)
             end
-
-            -- Save game's natural walkspeed once before boosting
-            if not DefaultWalkSpeed then
-                DefaultWalkSpeed = hum.WalkSpeed
-            end
-
-            -- 1. Real Humanoid Walk (plays real walking/running animation + natural turning!)
-            hum:MoveTo(wpPos)
-            if wpJump then
+            if needJump then
                 hum.Jump = true
-            end
-
-            -- 2. Apply Walk Speed (up to 500) + Smooth Path-Aligned Assist if WalkspeedManager clamps WalkSpeed
-            hum.WalkSpeed = targetSpeed
-            local actualWS = hum.WalkSpeed
-            local extraSpeed = targetSpeed - actualWS
-
-            if extraSpeed > 2 then
-                local flatToWp = Vector3.new(wpPos.X - curPos.X, 0, wpPos.Z - curPos.Z)
-                local distToWp = flatToWp.Magnitude
-                if distToWp > 0.5 then
-                    local dir = flatToWp.Unit
-                    local maxStep = (wpPos == mobPos) and math.max(0, distToWp - WALK_STOP_DIST) or distToWp
-                    local stepDist = math.min(extraSpeed * dt, maxStep)
-
-                    -- Wall safety check along path waypoint when Noclip is OFF
-                    if not IsNoclipActive() then
-                        local mobsFolder = workspace:FindFirstChild("Mobs")
-                        WallRayParams.FilterDescendantsInstances = mobsFolder and { char, mobsFolder } or { char }
-                        local hit = workspace:Raycast(curPos + Vector3.new(0, 1.2, 0), dir * (stepDist + 2.2), WallRayParams)
-                        if hit and hit.Instance and hit.Instance.CanCollide then
-                            stepDist = math.max(0, hit.Distance - 2.2)
-                        end
-                    end
-
-                    if stepDist > 0.01 then
-                        hrp.CFrame = hrp.CFrame + (dir * stepDist)
-                    end
-                end
             end
         end
     end)
@@ -7628,7 +7704,12 @@ do
     LP.CharacterAdded:Connect(function()
         FlyPos = nil
         FlyActiveNow = false
+        WalkMovingNow = false
         DefaultWalkSpeed = nil
+        if WSConn then
+            WSConn:Disconnect()
+            WSConn = nil
+        end
         ClearWalkPath()
         HidePlatform()
         table.clear(SavedCollide)
@@ -7668,6 +7749,8 @@ do
                     ReleaseFlyToGround()
                 else
                     ClearWalkPath()
+                    local char = LP.Character
+                    StopWalkingCleanly(char and char:FindFirstChildOfClass("Humanoid"))
                 end
                 AutoMobsMode = picked
             end
@@ -7710,8 +7793,6 @@ do
         end
     })
 end
-
-  
 
 --====================================================
 -- DUNGEON HEROES | AUTO SKILL AURA + SELECTIVE SPAM (FIXED)
