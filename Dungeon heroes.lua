@@ -7173,45 +7173,103 @@ end,
 UtilityTab:CreateSection("Tween Mobs")
 
 --====================================================
--- DUNGEON HEROES | AUTO MOBS (WALK MAX 500 + FIXED FLY 150) + NOCLIP
--- * Auto Targets Nearest Alive Mob in workspace.Mobs
--- * Mode Dropdown: Walk (Max 500, No Auto-Noclip) / Fly (Locked 150, Auto-Noclip)
--- * Zero Rubberband / Zero Jitter / Anti-Void Hold in Fly Mode
--- * Separate Noclip Toggle (Default OFF, NO Flag)
+-- DUNGEON HEROES | AUTO MOBS V2 (PATHFIND WALK + PLATFORM FLY)
+-- * Fly Mode: Platform Smooth Glide (Locked 150) + Fly Height Slider
+--   + Real Standing Stance (No Statue) + Auto Drop When No Mobs + Auto Noclip
+-- * Walk Mode: Real Pathfinding + Real Walk Animation (No Sliding / No Wall Stuck)
+--   + Max 500 Speed (No Auto Noclip)
+-- * Separate Noclip Toggle: Default OFF, NO Flag
 --====================================================
 do
     local TargetTab = UtilityTab -- Agar MainTab me rakhna ho toh MainTab kar dena
 
     local Players = game:GetService("Players")
     local RunService = game:GetService("RunService")
+    local PathfindingService = game:GetService("PathfindingService")
     local LP = Players.LocalPlayer
 
-    -- Settings & State
-    local FLY_FIXED_SPEED = 150 -- Fly mode me permanent 150 locked rahegi
-    local MAX_WALK_SPEED = 500
-    local WALK_STOP_DIST = 5    -- Mob se itni door rukega (no jitter)
-    local FLY_HOVER_Y = 5       -- Fly mode me mob ke thoda upar hover karega
+    -- Constants
+    local FLY_FIXED_SPEED = 150 -- Fly speed hamesha 150 par locked rahegi
+    local MAX_WALK_SPEED  = 500
+    local WALK_STOP_DIST  = 5
 
+    -- State
     local AutoMobsEnabled = false
-    local AutoMobsMode = "Walk" -- "Walk" | "Fly"
-    local WalkSpeedValue = 80
-    local ManualNoclip = false
+    local AutoMobsMode    = "Walk" -- "Walk" | "Fly"
+    local WalkSpeedValue  = 80
+    local FlyHeightValue  = 12     -- Mob ke upar kitne studs rehna hai
+    local ManualNoclip    = false
 
-    local FlyAnchorPos = nil
+    local FlyPos = nil
+    local FlyActiveNow = false
+    local FlyPlatform = nil
     local WasNoclipActive = false
     local SavedCollide = {}
+    local DefaultWalkSpeed = nil
 
-    local GroundRayParams = RaycastParams.new()
-    GroundRayParams.FilterType = Enum.RaycastFilterType.Exclude
-    GroundRayParams.IgnoreWater = true
+    -- Pathfinding State (Walk Mode)
+    local CurrentWaypoints = {}
+    local CurrentWpIndex = 1
+    local PathTargetMob = nil
+    local LastPathTargetPos = nil
+    local LastPathTime = 0
+    local IsComputingPath = false
+    local LastStuckCheckPos = nil
+    local LastStuckCheckTime = 0
 
     local WallRayParams = RaycastParams.new()
     WallRayParams.FilterType = Enum.RaycastFilterType.Exclude
     WallRayParams.IgnoreWater = true
 
+    -- ==========================================
+    -- PLATFORM HELPER (FLY MODE)
+    -- ==========================================
+    local function GetOrCreatePlatform()
+        if FlyPlatform and FlyPlatform.Parent then
+            return FlyPlatform
+        end
+        local old = workspace:FindFirstChild("SidAutoMobsPlatform")
+        if old then old:Destroy() end
+
+        local p = Instance.new("Part")
+        p.Name = "SidAutoMobsPlatform"
+        p.Size = Vector3.new(10, 1, 10)
+        p.Anchored = true
+        p.CanCollide = false
+        p.CanQuery = true
+        p.CanTouch = false
+        p.Material = Enum.Material.Neon
+        p.Color = Color3.fromRGB(0, 224, 255)
+        p.Transparency = 1
+        p.CFrame = CFrame.new(0, -5000, 0)
+        p.Parent = workspace
+        FlyPlatform = p
+        return p
+    end
+
+    local function ShowPlatformUnder(pos, char, hum, hrp)
+        local p = GetOrCreatePlatform()
+        local hipOffset = (hum and hum.HipHeight or 2) + (hrp and (hrp.Size.Y * 0.5) or 1)
+        p.CanCollide = true
+        p.CanQuery = true
+        p.Transparency = 0.55
+        p.CFrame = CFrame.new(pos.X, pos.Y - hipOffset - (p.Size.Y * 0.5), pos.Z)
+    end
+
+    local function HidePlatform()
+        if FlyPlatform and FlyPlatform.Parent then
+            FlyPlatform.CanCollide = false
+            FlyPlatform.Transparency = 1
+            FlyPlatform.CFrame = CFrame.new(0, -5000, 0)
+        end
+    end
+
+    -- ==========================================
+    -- NOCLIP & COLLISION HELPERS
+    -- ==========================================
     local function IsNoclipActive()
-        -- Fly mode me Noclip default ON; Walk mode me sirf Manual toggle se ON
-        return ManualNoclip or (AutoMobsEnabled and AutoMobsMode == "Fly")
+        -- Fly mode me sirf tab Auto-Noclip ON rahega jab mob active ho (no mobs par drop safely)
+        return ManualNoclip or (AutoMobsEnabled and AutoMobsMode == "Fly" and FlyActiveNow)
     end
 
     local function RestoreCollision()
@@ -7232,24 +7290,45 @@ do
         table.clear(SavedCollide)
     end
 
-    local function StopFlyPhysics()
-        FlyAnchorPos = nil
+    local function ClearWalkPath()
+        table.clear(CurrentWaypoints)
+        CurrentWpIndex = 1
+        PathTargetMob = nil
+        LastPathTargetPos = nil
+    end
+
+    local function ReleaseFlyToGround()
+        FlyActiveNow = false
+        FlyPos = nil
+        HidePlatform()
         if not IsNoclipActive() then
             RestoreCollision()
         end
         local char = LP.Character
         local hum = char and char:FindFirstChildOfClass("Humanoid")
-        local hrp = char and char:FindFirstChild("HumanoidRootPart")
         if hum then
             hum.PlatformStand = false
         end
-        if hrp then
-            hrp.AssemblyLinearVelocity = Vector3.zero
-            hrp.AssemblyAngularVelocity = Vector3.zero
+    end
+
+    local function StopAllAutoMovement()
+        ReleaseFlyToGround()
+        ClearWalkPath()
+        local char = LP.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local hrp = char and char:FindFirstChild("HumanoidRootPart")
+        if hum and hrp then
+            hum:MoveTo(hrp.Position)
+            if DefaultWalkSpeed then
+                hum.WalkSpeed = DefaultWalkSpeed
+                DefaultWalkSpeed = nil
+            end
         end
     end
 
-    -- Nearest Alive Real Mob Finder
+    -- ==========================================
+    -- NEAREST ALIVE MOB FINDER
+    -- ==========================================
     local function GetNearestMob(fromPos)
         local mobsFolder = workspace:FindFirstChild("Mobs")
         if not mobsFolder then return nil, nil end
@@ -7287,7 +7366,48 @@ do
     end
 
     -- ==========================================
-    -- NOCLIP LOOP (Stepped)
+    -- ASYNC PATHFINDING (FOR REAL WALKING AROUND WALLS)
+    -- ==========================================
+    local function RequestPathAsync(startPos, targetMob, goalPos)
+        if IsComputingPath then return end
+        IsComputingPath = true
+        LastPathTime = os.clock()
+        PathTargetMob = targetMob
+        LastPathTargetPos = goalPos
+
+        task.spawn(function()
+            local ok, path = pcall(function()
+                local p = PathfindingService:CreatePath({
+                    AgentRadius = 2.4,
+                    AgentHeight = 5,
+                    AgentCanJump = true,
+                    AgentCanClimb = true,
+                    WaypointSpacing = 4,
+                })
+                p:ComputeAsync(startPos, goalPos)
+                return p
+            end)
+
+            if ok and path and path.Status == Enum.PathStatus.Success then
+                local wps = path:GetWaypoints()
+                if #wps >= 2 then
+                    CurrentWaypoints = wps
+                    CurrentWpIndex = 2 -- 1st waypoint is startPos
+                else
+                    table.clear(CurrentWaypoints)
+                    CurrentWpIndex = 1
+                end
+            else
+                table.clear(CurrentWaypoints)
+                CurrentWpIndex = 1
+            end
+
+            IsComputingPath = false
+        end)
+    end
+
+    -- ==========================================
+    -- NOCLIP PHYSICS LOOP (Stepped)
     -- ==========================================
     RunService.Stepped:Connect(function()
         local active = IsNoclipActive()
@@ -7310,7 +7430,7 @@ do
     end)
 
     -- ==========================================
-    -- AUTO MOBS MAIN MOVEMENT LOOP (Heartbeat)
+    -- MAIN AUTO MOBS LOOP (Heartbeat)
     -- ==========================================
     RunService.Heartbeat:Connect(function(rawDt)
         if not AutoMobsEnabled then return end
@@ -7319,109 +7439,198 @@ do
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not (hrp and hum) or hum.Health <= 0 then
-            FlyAnchorPos = nil
+            ReleaseFlyToGround()
+            ClearWalkPath()
             return
         end
 
-        -- Clamp dt so lag spikes never cause rubberband
         local dt = math.min(rawDt, 0.05)
-        local _, mobPos = GetNearestMob(hrp.Position)
+        local targetMob, mobPos = GetNearestMob(hrp.Position)
 
+        -- ======================================
+        -- FLY MODE (PLATFORM GLIDE + REAL STANCE + AUTO DROP)
+        -- ======================================
         if AutoMobsMode == "Fly" then
-            -- Sync anchor on first frame or if dungeon teleported character
-            if not FlyAnchorPos or (hrp.Position - FlyAnchorPos).Magnitude > 80 then
-                FlyAnchorPos = hrp.Position
+            if not mobPos then
+                -- Mobs khatam -> platform hatao aur player ko ground par neeche utarne do!
+                if FlyActiveNow or FlyPos ~= nil then
+                    ReleaseFlyToGround()
+                end
+                return
             end
 
-            hum.PlatformStand = true
+            -- Keep player real (NO statue / NO PlatformStand!)
+            if hum.PlatformStand then
+                hum.PlatformStand = false
+            end
 
-            if mobPos then
-                local goalPos = mobPos + Vector3.new(0, FLY_HOVER_Y, 0)
-                local diff = goalPos - FlyAnchorPos
-                local dist = diff.Magnitude
+            FlyActiveNow = true
 
-                if dist > 1.5 then
-                    -- Permanent 150 speed (ignores WalkSpeedValue)
-                    local step = math.min(FLY_FIXED_SPEED * dt, dist)
-                    FlyAnchorPos = FlyAnchorPos + (diff.Unit * step)
-                end
+            if not FlyPos or (hrp.Position - FlyPos).Magnitude > 80 then
+                FlyPos = hrp.Position
+            end
 
-                local lookTarget = Vector3.new(mobPos.X, FlyAnchorPos.Y, mobPos.Z)
-                if (lookTarget - FlyAnchorPos).Magnitude > 0.1 then
-                    hrp.CFrame = CFrame.lookAt(FlyAnchorPos, lookTarget)
-                else
-                    hrp.CFrame = CFrame.new(FlyAnchorPos)
-                end
+            local goalPos = Vector3.new(mobPos.X, mobPos.Y + FlyHeightValue, mobPos.Z)
+            local diff = goalPos - FlyPos
+            local dist = diff.Magnitude
+
+            if dist > 0.75 then
+                -- Permanent 150 fixed speed smooth glide
+                local step = math.min(FLY_FIXED_SPEED * dt, dist)
+                FlyPos = FlyPos + (diff.Unit * step)
             else
-                -- Hold mid-air while waiting for next wave/room so you never fall through floor
-                hrp.CFrame = CFrame.new(FlyAnchorPos) * (hrp.CFrame - hrp.CFrame.Position)
+                FlyPos = goalPos
+            end
+
+            -- Place platform right under player's feet so Humanoid stays in real Running/Idle state
+            ShowPlatformUnder(FlyPos, char, hum, hrp)
+
+            -- Keep character upright facing mob (no sideways tilting, no stiff statue)
+            local lookTarget = Vector3.new(mobPos.X, FlyPos.Y, mobPos.Z)
+            if (lookTarget - FlyPos).Magnitude > 0.25 then
+                hrp.CFrame = CFrame.lookAt(FlyPos, lookTarget)
+            else
+                local _, yaw, _ = hrp.CFrame:ToEulerAnglesYXZ()
+                hrp.CFrame = CFrame.new(FlyPos) * CFrame.Angles(0, yaw, 0)
             end
 
             hrp.AssemblyLinearVelocity = Vector3.zero
             hrp.AssemblyAngularVelocity = Vector3.zero
-        else
-            -- WALK MODE (Smooth stepping up to 500, no auto-noclip)
-            if FlyAnchorPos ~= nil or hum.PlatformStand then
-                StopFlyPhysics()
+
+            -- Prevent Freefall flailing animation while standing on platform
+            if hum:GetState() == Enum.HumanoidStateType.Freefall then
+                hum:ChangeState(Enum.HumanoidStateType.Running)
             end
 
-            if not mobPos then return end
+        -- ======================================
+        -- WALK MODE (REAL PATHFINDING + REAL WALK ANIMATION + MAX 500)
+        -- ======================================
+        else
+            if FlyActiveNow or FlyPos ~= nil then
+                ReleaseFlyToGround()
+            end
 
-            local curPos = hrp.Position
-            local flatDiff = Vector3.new(mobPos.X - curPos.X, 0, mobPos.Z - curPos.Z)
-            local flatDist = flatDiff.Magnitude
-
-            if flatDist <= WALK_STOP_DIST then
-                -- Stop cleanly right at mob without drifting back & forth
-                hrp.AssemblyLinearVelocity = Vector3.new(0, hrp.AssemblyLinearVelocity.Y, 0)
+            if not mobPos then
+                if #CurrentWaypoints > 0 then
+                    ClearWalkPath()
+                    hum:MoveTo(hrp.Position)
+                end
+                if DefaultWalkSpeed then
+                    hum.WalkSpeed = DefaultWalkSpeed
+                    DefaultWalkSpeed = nil
+                end
                 return
             end
 
-            local dir = flatDiff.Unit
+            local curPos = hrp.Position
+            local flatDistToMob = Vector3.new(mobPos.X - curPos.X, 0, mobPos.Z - curPos.Z).Magnitude
+
+            if flatDistToMob <= WALK_STOP_DIST and math.abs(mobPos.Y - curPos.Y) < 10 then
+                -- Stop cleanly right next to mob
+                hum:MoveTo(curPos)
+                return
+            end
+
+            -- Recompute Pathfinding when target changes, moves far, or every 0.4s
+            local now = os.clock()
+            local needPath = (PathTargetMob ~= targetMob)
+                or (not LastPathTargetPos)
+                or ((mobPos - LastPathTargetPos).Magnitude > 7)
+                or (CurrentWpIndex > #CurrentWaypoints)
+                or ((now - LastPathTime) > 0.45)
+
+            if needPath and flatDistToMob > 8 then
+                RequestPathAsync(curPos, targetMob, mobPos)
+            end
+
+            -- Anti-stuck watchdog (jump + force repath if stuck on corner/obstacle)
+            if not LastStuckCheckPos then
+                LastStuckCheckPos = curPos
+                LastStuckCheckTime = now
+            elseif (now - LastStuckCheckTime) >= 0.55 then
+                if (curPos - LastStuckCheckPos).Magnitude < 1.8 then
+                    hum.Jump = true
+                    RequestPathAsync(curPos, targetMob, mobPos)
+                end
+                LastStuckCheckPos = curPos
+                LastStuckCheckTime = now
+            end
+
+            -- Pick active waypoint along the computed path
             local targetSpeed = math.clamp(WalkSpeedValue, 16, MAX_WALK_SPEED)
-            local maxMove = math.max(0, flatDist - WALK_STOP_DIST)
-            local stepDist = math.min(targetSpeed * dt, maxMove)
+            local wpPos = mobPos
+            local wpJump = false
 
-            local mobsFolder = workspace:FindFirstChild("Mobs")
-            local ignoreList = mobsFolder and { char, mobsFolder } or { char }
-
-            -- Wall check when Noclip is OFF (prevents wall bounce / rubberband)
-            if not IsNoclipActive() then
-                WallRayParams.FilterDescendantsInstances = ignoreList
-                local wallHit = workspace:Raycast(curPos + Vector3.new(0, 1, 0), dir * (stepDist + 2.2), WallRayParams)
-                if wallHit and wallHit.Instance and wallHit.Instance.CanCollide then
-                    stepDist = math.max(0, wallHit.Distance - 2.2)
-                    if stepDist < 0.2 then
-                        hum.Jump = true
+            if #CurrentWaypoints > 0 and CurrentWpIndex <= #CurrentWaypoints then
+                -- Advance through waypoints already reached (scaled for high walk speed)
+                local reachRadius = math.clamp(targetSpeed * dt + 3.5, 4, 14)
+                while CurrentWpIndex < #CurrentWaypoints do
+                    local wp = CurrentWaypoints[CurrentWpIndex]
+                    local dFlat = Vector3.new(wp.Position.X - curPos.X, 0, wp.Position.Z - curPos.Z).Magnitude
+                    if dFlat <= reachRadius then
+                        if wp.Action == Enum.PathWaypointAction.Jump then
+                            hum.Jump = true
+                        end
+                        CurrentWpIndex += 1
+                    else
+                        break
                     end
+                end
+                local activeWp = CurrentWaypoints[CurrentWpIndex]
+                if activeWp then
+                    wpPos = activeWp.Position
+                    wpJump = (activeWp.Action == Enum.PathWaypointAction.Jump)
                 end
             end
 
-            if stepDist > 0 then
-                local nextX = curPos.X + dir.X * stepDist
-                local nextZ = curPos.Z + dir.Z * stepDist
-                local nextY = curPos.Y
+            -- Save game's natural walkspeed once before boosting
+            if not DefaultWalkSpeed then
+                DefaultWalkSpeed = hum.WalkSpeed
+            end
 
-                -- Smooth ground/stairs following so character climbs ramps cleanly
-                GroundRayParams.FilterDescendantsInstances = ignoreList
-                local hipOffset = hum.HipHeight + (hrp.Size.Y * 0.5)
-                local groundHit = workspace:Raycast(Vector3.new(nextX, curPos.Y + 5, nextZ), Vector3.new(0, -14, 0), GroundRayParams)
-                if groundHit then
-                    local targetY = groundHit.Position.Y + hipOffset
-                    if targetY > curPos.Y - 4 and targetY < curPos.Y + 5 then
-                        nextY = targetY
+            -- 1. Real Humanoid Walk (plays real walking/running animation + natural turning!)
+            hum:MoveTo(wpPos)
+            if wpJump then
+                hum.Jump = true
+            end
+
+            -- 2. Apply Walk Speed (up to 500) + Smooth Path-Aligned Assist if WalkspeedManager clamps WalkSpeed
+            hum.WalkSpeed = targetSpeed
+            local actualWS = hum.WalkSpeed
+            local extraSpeed = targetSpeed - actualWS
+
+            if extraSpeed > 2 then
+                local flatToWp = Vector3.new(wpPos.X - curPos.X, 0, wpPos.Z - curPos.Z)
+                local distToWp = flatToWp.Magnitude
+                if distToWp > 0.5 then
+                    local dir = flatToWp.Unit
+                    local maxStep = (wpPos == mobPos) and math.max(0, distToWp - WALK_STOP_DIST) or distToWp
+                    local stepDist = math.min(extraSpeed * dt, maxStep)
+
+                    -- Wall safety check along path waypoint when Noclip is OFF
+                    if not IsNoclipActive() then
+                        local mobsFolder = workspace:FindFirstChild("Mobs")
+                        WallRayParams.FilterDescendantsInstances = mobsFolder and { char, mobsFolder } or { char }
+                        local hit = workspace:Raycast(curPos + Vector3.new(0, 1.2, 0), dir * (stepDist + 2.2), WallRayParams)
+                        if hit and hit.Instance and hit.Instance.CanCollide then
+                            stepDist = math.max(0, hit.Distance - 2.2)
+                        end
+                    end
+
+                    if stepDist > 0.01 then
+                        hrp.CFrame = hrp.CFrame + (dir * stepDist)
                     end
                 end
-
-                local newPos = Vector3.new(nextX, nextY, nextZ)
-                hrp.CFrame = CFrame.lookAt(newPos, Vector3.new(mobPos.X, nextY, mobPos.Z))
-                hrp.AssemblyLinearVelocity = Vector3.new(0, math.min(hrp.AssemblyLinearVelocity.Y, 0), 0)
             end
         end
     end)
 
     LP.CharacterAdded:Connect(function()
-        FlyAnchorPos = nil
+        FlyPos = nil
+        FlyActiveNow = false
+        DefaultWalkSpeed = nil
+        ClearWalkPath()
+        HidePlatform()
         table.clear(SavedCollide)
     end)
 
@@ -7435,10 +7644,7 @@ do
         Callback = function(Value)
             AutoMobsEnabled = (Value == true)
             if not AutoMobsEnabled then
-                StopFlyPhysics()
-            elseif AutoMobsMode == "Fly" then
-                local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
-                FlyAnchorPos = hrp and hrp.Position or nil
+                StopAllAutoMovement()
             end
         end
     })
@@ -7459,13 +7665,11 @@ do
 
             if picked ~= AutoMobsMode then
                 if AutoMobsMode == "Fly" then
-                    StopFlyPhysics()
+                    ReleaseFlyToGround()
+                else
+                    ClearWalkPath()
                 end
                 AutoMobsMode = picked
-                if AutoMobsEnabled and AutoMobsMode == "Fly" then
-                    local hrp = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
-                    FlyAnchorPos = hrp and hrp.Position or nil
-                end
             end
         end
     })
@@ -7482,6 +7686,18 @@ do
         end
     })
 
+    TargetTab:CreateSlider({
+        Name = "Fly Height (Above Mob)",
+        Range = {0, 50},
+        Increment = 1,
+        Suffix = " Studs",
+        CurrentValue = 12,
+        Flag = "SidFlyHeight",
+        Callback = function(Value)
+            FlyHeightValue = math.clamp(tonumber(Value) or 12, 0, 50)
+        end
+    })
+
     -- Separate Noclip Toggle: Default OFF, NO Flag
     TargetTab:CreateToggle({
         Name = "Noclip",
@@ -7494,7 +7710,6 @@ do
         end
     })
 end
-
 
   
 
