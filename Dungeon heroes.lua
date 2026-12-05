@@ -6676,9 +6676,6 @@ end
 do
 -- ================= Pet Ara =======================
 
---========================================================
--- DUNGEON HEROES | RAYFIELD TURBO PET AURA (SAFE EXEC)
---========================================================
 local Players = game:GetService("Players")
 local RS = game:GetService("ReplicatedStorage")
 local RunService = game:GetService("RunService")
@@ -6691,9 +6688,7 @@ local MobsSys = nil
 pcall(function()
     local sys = RS:FindFirstChild("Systems")
     local mobsMod = sys and sys:FindFirstChild("Mobs")
-    if mobsMod then
-        MobsSys = require(mobsMod)
-    end
+    if mobsMod then MobsSys = require(mobsMod) end
 end)
 
 local ModelProvider = nil
@@ -6704,58 +6699,41 @@ end)
 -- State
 local AuraEnabled = false
 local IgnoreTargetDummy = true
-local BurstCount = 30
-local MaxBurst = 50
+local MultiAttackRotate = true -- ON = Full 6 hits/s + instant burst | OFF = Highest DMG attack only (5 hits/s)
+local PingBufferMs = 15        -- Safe margin above server's 200ms part cooldown (0% dropped hits)
 
-local BestAtkCache = {}
-local BurstSliderRef = nil
-local BurstInputRef = nil
+local AttacksCache = {}        -- [pet] = sorted list of valid { AtkName, PartName, Key, RawRange, Mult }
+local PetBuckets = setmetatable({}, { __mode = "k" }) -- Client mirror of server v_u_65[pet]
 local BestAtkLabelRef = nil
-local SyncingUI = false
 
-local function GetMyPet()
+-- All owned active pets/minions (each gets its own 12-token server bucket)
+local function GetMyPets()
+    local list = {}
     local mobsFolder = workspace:FindFirstChild("Mobs")
-    if not mobsFolder then return nil end
+    if not mobsFolder then return list end
     for _, m in ipairs(mobsFolder:GetChildren()) do
         if m:GetAttribute("Owner") == LP.Name and (tonumber(m:GetAttribute("HP")) or 0) > 0 and m.PrimaryPart then
-            return m
+            table.insert(list, m)
         end
     end
-    return nil
+    return list
 end
 
-local function IsValidEnemy(Mob, MyPet)
-    if not Mob or not Mob:IsA("Model") or not Mob.PrimaryPart then
-        return false
-    end
-    if Mob == MyPet then
-        return false
-    end
-    if IgnoreTargetDummy and Mob.Name == "TargetDummy" then
-        return false
-    end
+local function IsValidEnemy(Mob, OwnedSet)
+    if not Mob or not Mob:IsA("Model") or not Mob.PrimaryPart then return false end
+    if OwnedSet[Mob] then return false end
+    if IgnoreTargetDummy and Mob.Name == "TargetDummy" then return false end
 
     local Owner = Mob:GetAttribute("Owner")
-    if Owner ~= nil and Owner ~= "" then
-        return false
-    end
-    if string.find(Mob.Name, "Dummy") then
-        return true
-    end
-    if Mob:GetAttribute("IneligibleTarget") then
-        return false
-    end
+    if Owner ~= nil and Owner ~= "" then return false end
+    if string.find(Mob.Name, "Dummy") then return true end
+    if Mob:GetAttribute("IneligibleTarget") then return false end
 
     local HP = tonumber(Mob:GetAttribute("HP"))
-    if HP ~= nil then
-        return HP > 0
-    end
+    if HP ~= nil then return HP > 0 end
 
     local Humanoid = Mob:FindFirstChildOfClass("Humanoid")
-    if Humanoid then
-        return Humanoid.Health > 0
-    end
-    return true
+    return Humanoid and (Humanoid.Health > 0) or true
 end
 
 local function GetAttacksFolderClient(pet)
@@ -6765,15 +6743,11 @@ local function GetAttacksFolderClient(pet)
             local diff = (mobData and mobData.difficulty) or pet:GetAttribute("Difficulty")
             return MobsSys:GetMobAttacksFolder(pet.Name, diff) or MobsSys:GetMobAttacksFolder(pet.Name)
         end)
-        if ok and folder then
-            return folder
-        end
+        if ok and folder then return folder end
     end
 
     if ModelProvider then
-        local ok, tpl = pcall(function()
-            return ModelProvider:GetModel(pet.Name)
-        end)
+        local ok, tpl = pcall(function() return ModelProvider:GetModel(pet.Name) end)
         if ok and tpl then
             local diff = pet:GetAttribute("Difficulty")
             local atkFolder = (diff and tpl:FindFirstChild("Attacks_" .. tostring(diff)))
@@ -6789,27 +6763,21 @@ local function GetAttacksFolderClient(pet)
             return atkFolder
         end
     end
-
     return nil
 end
 
--- Fixed: Sirf valid BasePart pick karega (ResolvePetAttackHitPart L1274-1281 ke exact match me)
-local function GetBestPetAttack(pet)
-    if BestAtkCache[pet] then
-        return BestAtkCache[pet]
-    end
-    for cachedPet in pairs(BestAtkCache) do
-        if not cachedPet.Parent then
-            BestAtkCache[cachedPet] = nil
-        end
+-- Collects ALL distinct valid BasePart attacks, sorted by highest HitDamage first
+local function GetPetAttacks(pet)
+    if AttacksCache[pet] then return AttacksCache[pet] end
+    for cachedPet in pairs(AttacksCache) do
+        if not cachedPet.Parent then AttacksCache[cachedPet] = nil end
     end
 
     local folder = GetAttacksFolderClient(pet)
     if not folder then return nil end
 
-    local best = nil
-    local bestDmg = -1
-    local bestRange = -1
+    local attacks = {}
+    local seenKey = {}
 
     for _, atk in ipairs(folder:GetChildren()) do
         local atkRangeObj = atk:FindFirstChild("AttackRange")
@@ -6817,48 +6785,54 @@ local function GetBestPetAttack(pet)
 
         for _, child in ipairs(atk:GetDescendants()) do
             if child:IsA("BasePart") and not child:FindFirstChild("IsHeal") then
-                local hd = child:FindFirstChild("HitDamage")
-                local dmgMult = (hd and tonumber(hd.Value)) or 1
-                if dmgMult > bestDmg or (dmgMult == bestDmg and rawRange > bestRange) then
-                    bestDmg = dmgMult
-                    bestRange = rawRange
-                    best = {
+                local key = atk.Name .. "|" .. child.Name
+                if not seenKey[key] then
+                    seenKey[key] = true
+                    local hd = child:FindFirstChild("HitDamage")
+                    local dmgMult = (hd and tonumber(hd.Value)) or 1
+                    table.insert(attacks, {
                         AtkName = atk.Name,
                         PartName = child.Name,
+                        Key = key,
                         RawRange = rawRange,
                         Mult = dmgMult,
-                    }
+                    })
                 end
             end
         end
     end
 
-    if best then
-        BestAtkCache[pet] = best
-    end
-    return best
+    if #attacks == 0 then return nil end
+
+    table.sort(attacks, function(a, b)
+        if a.Mult ~= b.Mult then return a.Mult > b.Mult end
+        return a.RawRange > b.RawRange
+    end)
+
+    AttacksCache[pet] = attacks
+    return attacks
 end
 
--- Fixed: Exact server v_u_96 range math + smart clustering (All-or-Nothing reject se bachne ke liye)
-local function GetTargetBatches(pet, rawAtkRange)
+-- Picks the single highest-value mob cluster within exact v_u_96 server validation bounds
+local function GetBestTargetCluster(pet, rawAtkRange, ownedSet)
     local char = LP.Character
     local root = char and char.PrimaryPart
     local petRoot = pet and pet.PrimaryPart
-    if not (root and petRoot) then return {} end
+    if not (root and petRoot) then return nil, nil end
 
     local mobsFolder = workspace:FindFirstChild("Mobs")
-    if not mobsFolder then return {} end
+    if not mobsFolder then return nil, nil end
 
     local playerPos = root.Position
     local petPos = petRoot.Position
 
-    -- Server Check L205-210: Pet player se 90 studs ke andar hona chahiye (PhysicsDash me 145)
+    -- v_u_96 L205-213: Pet & spoofPos must be <= 90 studs from player (145 during PhysicsDash)
     local maxSpoofDist = pet:GetAttribute("PhysicsDash") and 138 or 84
     if (petPos - playerPos).Magnitude > (maxSpoofDist + 4) then
-        return {}
+        return nil, nil
     end
 
-    -- Server Check L215-219: (AttackRange * scale * giantMult) + 12 (hum +6 safe margin rakhenge)
+    -- v_u_96 L215-219: (AttackRange * scale * giantMult) + 12 (safe +6 buffer)
     local scale = tonumber(pet:GetAttribute("Scale")) or 1
     local giantMult = 1
     if MobsSys then
@@ -6872,77 +6846,72 @@ local function GetTargetBatches(pet, rawAtkRange)
     end
     local safeHitRange = (rawAtkRange * scale * giantMult) + 6
 
-    -- Collect enemies passing both SanitizeTargetList (<=150 from pet) & v_u_96
     local candidates = {}
     for _, m in ipairs(mobsFolder:GetChildren()) do
-        if IsValidEnemy(m, pet) then
+        if IsValidEnemy(m, ownedSet) then
             local mp = m.PrimaryPart.Position
-            local distFromPlayer = (mp - playerPos).Magnitude
-            local distFromPet = (mp - petPos).Magnitude
-            if distFromPet <= 145 and distFromPlayer <= (maxSpoofDist + safeHitRange) then
-                table.insert(candidates, { mob = m, pos = mp, dist = distFromPlayer })
+            local distP = (mp - playerPos).Magnitude
+            local distPet = (mp - petPos).Magnitude
+            if distPet <= 145 and distP <= (maxSpoofDist + safeHitRange) then
+                table.insert(candidates, { mob = m, pos = mp, dist = distP })
             end
         end
     end
 
-    if #candidates == 0 then return {} end
+    if #candidates == 0 then return nil, nil end
     table.sort(candidates, function(a, b) return a.dist < b.dist end)
 
-    -- Group mobs into server-safe clusters so 1 distant mob never cancels the whole packet
-    local batches = {}
-    local used = {}
-    for i = 1, #candidates do
-        if not used[i] then
-            local anchorPos = candidates[i].pos
-            local offset = anchorPos - playerPos
-            local spoofPos = (offset.Magnitude > maxSpoofDist)
-                and (playerPos + offset.Unit * maxSpoofDist)
-                or anchorPos
+    -- Anchor on closest mob (or boss) so spoofPos catches the tightest valid pack (<= 50 cap L810)
+    local anchorPos = candidates[1].pos
+    local offset = anchorPos - playerPos
+    local spoofPos = (offset.Magnitude > maxSpoofDist)
+        and (playerPos + offset.Unit * maxSpoofDist)
+        or anchorPos
 
-            local group = {}
-            for j = i, #candidates do
-                if not used[j] then
-                    local mp = candidates[j].pos
-                    if (mp - spoofPos).Magnitude <= safeHitRange or (mp - petPos).Magnitude <= (safeHitRange - 4) then
-                        used[j] = true
-                        table.insert(group, candidates[j].mob)
-                    end
-                end
-            end
-
-            if #group > 0 then
-                table.insert(batches, { targets = group, spoofPos = spoofPos })
-                if #batches >= 3 then break end -- Max 3 clusters per frame (mobile friendly)
-            end
+    local targets = {}
+    for _, c in ipairs(candidates) do
+        if (c.pos - spoofPos).Magnitude <= safeHitRange or (c.pos - petPos).Magnitude <= (safeHitRange - 4) then
+            table.insert(targets, c.mob)
+            if #targets >= 50 then break end
         end
     end
 
-    return batches
+    return (#targets > 0) and targets or nil, spoofPos
 end
 
-local function ApplyBurst(val, fromSlider)
-    if SyncingUI then return end
-    local num = math.clamp(math.floor(tonumber(val) or 1), 1, MaxBurst)
-    BurstCount = num
-
-    SyncingUI = true
-    if not fromSlider and BurstSliderRef and type(BurstSliderRef.Set) == "function" then
-        pcall(function() BurstSliderRef:Set(num) end)
+-- Exact mirror of server acceptPetHit (12 max tokens, 6/sec refill, 0.20s + buffer per part)
+local function GetPetBucket(pet, now)
+    local st = PetBuckets[pet]
+    if not st then
+        st = { tokens = 12, at = now, parts = {} }
+        PetBuckets[pet] = st
+    else
+        st.tokens = math.min(12, st.tokens + (now - st.at) * 5.95)
+        st.at = now
     end
-    if BurstInputRef and type(BurstInputRef.Set) == "function" then
-        pcall(function() BurstInputRef:Set(tostring(num)) end)
-    end
-    SyncingUI = false
+    return st
 end
 
-BestAtkLabelRef = MainTab:CreateLabel("Locked Skill: Waiting for pet...")
+-- ==========================================
+-- RAYFIELD UI CONTROLS
+-- ==========================================
+BestAtkLabelRef = MainTab:CreateLabel("Pet Aura: Waiting for pet...")
 
 MainTab:CreateToggle({
-    Name = "Pet Aura",
+    Name = "Pet Aura (Max Speed Sync)",
     CurrentValue = false,
     Flag = "DH_TurboPetAura_Enabled",
     Callback = function(Value)
         AuraEnabled = Value
+    end,
+})
+
+MainTab:CreateToggle({
+    Name = "Multi-Attack Rotation (6/s + 12x Burst)",
+    CurrentValue = true,
+    Flag = "DH_TurboPetAura_MultiRotate",
+    Callback = function(Value)
+        MultiAttackRotate = Value
     end,
 })
 
@@ -6955,32 +6924,15 @@ MainTab:CreateToggle({
     end,
 })
 
-BurstSliderRef = MainTab:CreateSlider({
-    Name = "Burst Multiplier",
-    Range = {1, MaxBurst},
-    Increment = 1,
-    Suffix = "x",
-    CurrentValue = BurstCount,
-    Flag = "DH_TurboPetAura_BurstSlider",
+MainTab:CreateSlider({
+    Name = "Ping Safety Buffer",
+    Range = {0, 50},
+    Increment = 5,
+    Suffix = "ms",
+    CurrentValue = PingBufferMs,
+    Flag = "DH_TurboPetAura_PingBuffer",
     Callback = function(Value)
-        ApplyBurst(Value, true)
-    end,
-})
-
-BurstInputRef = MainTab:CreateInput({
-    Name = "Type Burst Count",
-    CurrentValue = tostring(BurstCount),
-    PlaceholderText = "Enter 1 to 50",
-    RemoveTextAfterFocusLost = false,
-    Flag = "DH_TurboPetAura_BurstInput",
-    Callback = function(Text)
-        local cleaned = string.gsub(Text or "", "[^%d]", "")
-        local parsed = tonumber(cleaned)
-        if parsed and parsed >= 1 then
-            ApplyBurst(parsed, false)
-        else
-            ApplyBurst(BurstCount, false)
-        end
+        PingBufferMs = Value
     end,
 })
 
@@ -6998,33 +6950,54 @@ local function UpdateLockedLabel(txt)
 end
 
 -- ==========================================
--- MAIN UNTHROTTLED BURST LOOP
+-- MAIN SERVER-SYNCED MULTI-ATTACK LOOP
 -- ==========================================
 task.spawn(function()
     while true do
-        local pet = GetMyPet()
-        if not pet then
-            UpdateLockedLabel("Locked Skill: No active pet")
+        local pets = GetMyPets()
+        if #pets == 0 then
+            UpdateLockedLabel("Pet Aura: No active pet")
             task.wait(0.25)
         else
-            local bestAtk = GetBestPetAttack(pet)
-            if bestAtk then
+            local ownedSet = {}
+            for _, p in ipairs(pets) do ownedSet[p] = true end
+
+            local primaryPet = pets[1]
+            local primaryAtks = GetPetAttacks(primaryPet)
+            if primaryAtks then
+                local top = primaryAtks[1]
                 UpdateLockedLabel(string.format(
-                    "Locked Skill: %s [%s] (%sx)",
-                    tostring(bestAtk.AtkName),
-                    tostring(bestAtk.PartName),
-                    tostring(bestAtk.Mult)
+                    "Pets: %d | Top: %s (%sx) | Parts: %d",
+                    #pets, top.AtkName, tostring(top.Mult), #primaryAtks
                 ))
             else
-                UpdateLockedLabel("Locked Skill: No valid BasePart attack (" .. tostring(pet.Name) .. ")")
+                UpdateLockedLabel("Pet Aura: No valid attacks (" .. primaryPet.Name .. ")")
             end
 
-            if AuraEnabled and PetDamageRemote and bestAtk then
-                local batches = GetTargetBatches(pet, bestAtk.RawRange)
-                if #batches > 0 then
-                    for _, b in ipairs(batches) do
-                        for _ = 1, BurstCount do
-                            PetDamageRemote:FireServer(pet, bestAtk.AtkName, bestAtk.PartName, b.targets, b.spoofPos)
+            if AuraEnabled and PetDamageRemote then
+                local now = os.clock()
+                local partCd = 0.20 + (PingBufferMs / 1000)
+
+                for _, pet in ipairs(pets) do
+                    local atks = GetPetAttacks(pet)
+                    if atks then
+                        local bucket = GetPetBucket(pet, now)
+                        local maxIdx = MultiAttackRotate and #atks or 1
+
+                        -- Always prioritize highest DMG attack first; fill remaining tokens with secondary attacks
+                        for i = 1, maxIdx do
+                            if bucket.tokens < 1.02 then break end
+                            local atk = atks[i]
+                            local lastPartHit = bucket.parts[atk.Key]
+
+                            if not lastPartHit or (now - lastPartHit) >= partCd then
+                                local targets, spoofPos = GetBestTargetCluster(pet, atk.RawRange, ownedSet)
+                                if targets then
+                                    PetDamageRemote:FireServer(pet, atk.AtkName, atk.PartName, targets, spoofPos)
+                                    bucket.tokens = bucket.tokens - 1
+                                    bucket.parts[atk.Key] = now
+                                end
+                            end
                         end
                     end
                 end
@@ -7035,6 +7008,7 @@ task.spawn(function()
         end
     end
 end)
+
 
 end
 
