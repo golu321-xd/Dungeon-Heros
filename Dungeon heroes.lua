@@ -13557,11 +13557,11 @@ end
 })
 
 --====================================================================
--- DUNGEON HEROES | FIXED INSTANT AUTO-REJOIN + 1/1 SOLO LAUNCH (V2)
--- * ZERO-DELAY Kick (267) & Disconnect (277/278/279) Detector First!
--- * Never Hangs in Dungeon (Parties Only Loads in Lobby)
--- * Shows "Auto-Rejoin: ON" Badge in Dungeon so You Know It's Armed
--- * Includes Safe Local Kick Test Button (No Anti-Cheat Risk)
+-- DUNGEON HEROES | OVERNIGHT AFK V3 (TP FAIL + RECONNECT + 1/1 SOLO)
+-- * TP Fail in Dungeon -> Game's Own Server Remotes Return to Lobby
+-- * Disconnect Popup -> Auto-Taps "Reconnect / Retry" Button
+-- * Kick (Leave-Only) -> Untouched (ZERO Screen Freeze Bug!)
+-- * Lobby -> Instant 1/1 Solo Launch + Stranger Failsafe
 --====================================================================
 
 do
@@ -13572,6 +13572,8 @@ do
     local HttpService = game:GetService("HttpService")
     local CoreGui = game:GetService("CoreGui")
     local VirtualUser = game:GetService("VirtualUser")
+    local VIM = nil
+    pcall(function() VIM = game:GetService("VirtualInputManager") end)
 
     local LP = Players.LocalPlayer
     while not LP do
@@ -13581,11 +13583,11 @@ do
 
     local LOBBY_PLACE_ID = 94845773826960
     local SAVE_FILE = "DH_OvernightAFK.json"
-    -- Agar Delta ke Autoexecute folder me Main Hub link daal rakha hai toh isko "" hi chhodo
+    -- Delta ke Autoexecute folder me Main Hub link hai toh isko "" hi chhodo
     local BACKUP_HUB_LOADSTRING = ""
 
     -- ==========================================
-    -- 1. LOAD SAVED STATE IMMEDIATELY
+    -- 1. PERSISTENT CONFIG
     -- ==========================================
     local State = {
         Enabled = false,
@@ -13645,108 +13647,180 @@ do
     end)
 
     -- ==========================================
-    -- 2. INSTANT 0-SECOND REJOIN ENGINE (RUNS FIRST!)
+    -- 2. HELPER: TAP ROBLOX POPUP BUTTONS SAFELY
     -- ==========================================
-    local IsRejoining = false
-    local function RejoinLobby(reason, forceNow)
-        if (not State.Enabled and not forceNow) or IsRejoining then return end
-        IsRejoining = true
-        warn("[Overnight AFK] Instant Rejoin ->", reason)
-
+    local function QueueBackupHub()
         local qot = queue_on_teleport or (syn and syn.queue_on_teleport)
         if type(qot) == "function" and BACKUP_HUB_LOADSTRING:find("http", 1, true) then
             pcall(qot, BACKUP_HUB_LOADSTRING)
         end
+    end
 
-        -- Attempt 1: INSTANT (0s delay) before Roblox closes transport!
-        pcall(function() GuiService:ClearError() end)
-        pcall(function() TeleportService:Teleport(LOBBY_PLACE_ID, LP) end)
-
-        -- Fast Retry Loop if first attempt didn't go through
-        task.spawn(function()
-            while State.Enabled or forceNow do
-                task.wait(4)
-                pcall(function() GuiService:ClearError() end)
-                local ok = pcall(function()
-                    TeleportService:Teleport(LOBBY_PLACE_ID, LP)
-                end)
-                if not ok then
-                    pcall(function() TeleportService:Teleport(LOBBY_PLACE_ID) end)
+    local function GetButtonLabelText(btn)
+        local txt = ""
+        if btn:IsA("TextButton") and type(btn.Text) == "string" then
+            txt = btn.Text
+        end
+        if txt == "" then
+            for _, d in ipairs(btn:GetDescendants()) do
+                if d:IsA("TextLabel") and type(d.Text) == "string" and d.Text ~= "" then
+                    txt = d.Text
+                    break
                 end
             end
-            IsRejoining = false
+        end
+        return string.lower(txt)
+    end
+
+    local function TapGuiButton(btn)
+        if not btn or not btn.Parent then return end
+        -- Method 1: Executor signal fire
+        pcall(function()
+            if type(firesignal) == "function" then
+                firesignal(btn.Activated)
+                firesignal(btn.MouseButton1Click)
+            elseif type(getconnections) == "function" then
+                for _, conn in ipairs(getconnections(btn.Activated)) do conn:Fire() end
+                for _, conn in ipairs(getconnections(btn.MouseButton1Click)) do conn:Fire() end
+            end
+        end)
+        -- Method 2: Real screen tap via VirtualInputManager
+        pcall(function()
+            if VIM and btn:IsA("GuiObject") then
+                local pos = btn.AbsolutePosition
+                local sz = btn.AbsoluteSize
+                local x = pos.X + (sz.X * 0.5)
+                local y = pos.Y + (sz.Y * 0.5)
+                local sg = btn:FindFirstAncestorOfClass("ScreenGui")
+                if sg and not sg.IgnoreGuiInset then
+                    local inset = GuiService:GetGuiInset()
+                    y = y + inset.Y
+                end
+                VIM:SendMouseButtonEvent(x, y, 0, true, game, 1)
+                task.wait(0.05)
+                VIM:SendMouseButtonEvent(x, y, 0, false, game, 1)
+            end
         end)
     end
 
-    -- Detector 1: GuiService Error (Fires instantly on Error 267, 277, 278, 279)
-    GuiService.ErrorMessageChanged:Connect(function()
-        local msg = GuiService:GetErrorMessage()
-        if msg and msg ~= "" then
-            RejoinLobby("Error: " .. msg)
-        end
-    end)
+    -- ==========================================
+    -- 3. TP FAIL RECOVERY (SERVER-SIDE LOBBY RETURN)
+    -- ==========================================
+    local IsRecoveringTP = false
 
-    -- Detector 2: ErrorPrompt Popup (ChildAdded + Visibility Watch)
-    task.spawn(function()
-        local promptGui = CoreGui:WaitForChild("RobloxPromptGui", 15)
-        local overlay = promptGui and promptGui:WaitForChild("promptOverlay", 15)
-        if not overlay then return end
+    local function ReturnToLobbyFromDungeon(reason, forceNow)
+        if (not State.Enabled and not forceNow) or IsRecoveringTP then return end
+        if game.PlaceId == LOBBY_PLACE_ID then return end
+        IsRecoveringTP = true
+        warn("[Overnight V3] TP Fail Recovery -> Returning to Lobby:", reason)
+        QueueBackupHub()
 
-        local function hookPrompt(obj)
-            if obj and obj.Name == "ErrorPrompt" then
-                if obj:IsA("GuiObject") and obj.Visible then
-                    RejoinLobby("ErrorPrompt Active")
-                end
-                obj:GetPropertyChangedSignal("Visible"):Connect(function()
-                    if obj.Visible then
-                        RejoinLobby("ErrorPrompt Shown")
+        task.spawn(function()
+            while (State.Enabled or forceNow) and game.PlaceId ~= LOBBY_PLACE_ID do
+                local remFolder = RS:FindFirstChild("Remotes")
+                if remFolder then
+                    -- Step A: Game's own Return-to-Lobby remote
+                    local tpLobby = remFolder:FindFirstChild("TeleportToDungeonLobby")
+                    if tpLobby and tpLobby:IsA("RemoteEvent") then
+                        pcall(function() tpLobby:FireServer() end)
                     end
-                end)
-            end
-        end
+                    task.wait(2.5)
+                    if game.PlaceId == LOBBY_PLACE_ID then break end
 
-        for _, ch in ipairs(overlay:GetChildren()) do hookPrompt(ch) end
-        overlay.ChildAdded:Connect(function(ch)
-            hookPrompt(ch)
-            if ch and ch.Name == "ErrorPrompt" then
-                RejoinLobby("ErrorPrompt Added")
+                    -- Step B: Backup ExitDungeon remote
+                    local exitDung = remFolder:FindFirstChild("ExitDungeon")
+                    if exitDung and exitDung:IsA("RemoteEvent") then
+                        pcall(function() exitDung:FireServer() end)
+                    end
+                    task.wait(2.5)
+                    if game.PlaceId == LOBBY_PLACE_ID then break end
+
+                    -- Step C: Backup SetExitChoice remote
+                    local exitChoice = remFolder:FindFirstChild("SetExitChoice")
+                    if exitChoice and exitChoice:IsA("RemoteEvent") then
+                        pcall(function() exitChoice:FireServer("Lobby") end)
+                    end
+                end
+                task.wait(6)
+                if forceNow then break end
             end
+            IsRecoveringTP = false
         end)
-    end)
+    end
 
-    -- Detector 3: Backup Polling Loop (Catches any reused/missed prompt every 0.5s)
-    task.spawn(function()
-        while true do
-            task.wait(0.5)
-            if State.Enabled and not IsRejoining then
-                local msg = ""
-                pcall(function() msg = GuiService:GetErrorMessage() end)
-                if msg ~= "" then
-                    RejoinLobby("Poll Error: " .. msg)
-                else
-                    local pg = CoreGui:FindFirstChild("RobloxPromptGui")
-                    local ov = pg and pg:FindFirstChild("promptOverlay")
-                    local ep = ov and ov:FindFirstChild("ErrorPrompt")
-                    if ep and ep:IsA("GuiObject") and ep.Visible then
-                        RejoinLobby("Poll ErrorPrompt")
-                    end
-                end
-            end
-        end
-    end)
-
-    -- Detector 4: Teleport Failed
+    -- Trigger 1: Official Teleport Failed Event (GoAgain / Queue / Error 769/773)
     TeleportService.TeleportInitFailed:Connect(function(plr, result, errMsg)
-        if plr == LP and State.Enabled then
-            warn("[Overnight AFK] TP Failed:", result, errMsg)
-            task.wait(2)
-            IsRejoining = false
-            RejoinLobby("TeleportInitFailed")
+        if plr ~= LP or not State.Enabled then return end
+        warn("[Overnight V3] TeleportInitFailed:", result, errMsg)
+        task.wait(2)
+
+        -- Connection is still alive on TP Fail, so clearing TP dialog is safe here
+        pcall(function() GuiService:ClearError() end)
+
+        if game.PlaceId ~= LOBBY_PLACE_ID then
+            ReturnToLobbyFromDungeon("TeleportInitFailed: " .. tostring(result))
+        else
+            -- Already in Lobby: party launcher loop will retry automatically
+            QueueBackupHub()
         end
     end)
 
     -- ==========================================
-    -- 3. SMALL STATUS BADGE (CONFIRMS ARMED IN DUNGEON)
+    -- 4. POPUP WATCHER (RECONNECT / RETRY / TP FAIL ONLY)
+    --    * NEVER touches Leave-only Kick (Error 267) -> No Freeze!
+    -- ==========================================
+    task.spawn(function()
+        while true do
+            task.wait(2.5)
+            if State.Enabled then
+                pcall(function()
+                    local pg = CoreGui:FindFirstChild("RobloxPromptGui")
+                    local ov = pg and pg:FindFirstChild("promptOverlay")
+                    local ep = ov and ov:FindFirstChild("ErrorPrompt")
+                    if not (ep and ep:IsA("GuiObject") and ep.Visible) then return end
+
+                    local retryBtn = nil
+                    local okBtn = nil
+                    local msgText = ""
+
+                    for _, d in ipairs(ep:GetDescendants()) do
+                        if d:IsA("TextLabel") and type(d.Text) == "string" and #d.Text > #msgText then
+                            msgText = string.lower(d.Text)
+                        elseif d:IsA("TextButton") or d:IsA("ImageButton") then
+                            local nm = string.lower(d.Name)
+                            local tx = GetButtonLabelText(d)
+                            if nm:find("reconnect") or nm:find("retry") or tx:find("reconnect") or tx:find("retry") then
+                                retryBtn = d
+                            elseif nm:find("confirm") or nm == "okbutton" or tx == "ok" then
+                                okBtn = d
+                            end
+                        end
+                    end
+
+                    -- Case A: Disconnect popup with Reconnect / Retry button
+                    if retryBtn then
+                        QueueBackupHub()
+                        if game.PlaceId == LOBBY_PLACE_ID then
+                            pcall(function() TeleportService:Teleport(LOBBY_PLACE_ID, LP) end)
+                        end
+                        TapGuiButton(retryBtn)
+
+                    -- Case B: Teleport Failed popup (OK button + "teleport" in text)
+                    elseif okBtn and msgText:find("teleport") then
+                        TapGuiButton(okBtn)
+                        pcall(function() GuiService:ClearError() end)
+                        if game.PlaceId ~= LOBBY_PLACE_ID then
+                            ReturnToLobbyFromDungeon("Teleport Fail Popup")
+                        end
+                    end
+                    -- Case C: Kick (only "Leave" button) -> Intentionally ignored so screen never freezes
+                end)
+            end
+        end
+    end)
+
+    -- ==========================================
+    -- 5. ARMED STATUS BADGE IN DUNGEON
     -- ==========================================
     local function GetGuiParent()
         local okH, hui = pcall(function() return gethui and gethui() end)
@@ -13765,13 +13839,13 @@ do
             sg.Parent = GetGuiParent()
 
             local pill = Instance.new("TextLabel")
-            pill.Size = UDim2.fromOffset(220, 28)
-            pill.Position = UDim2.new(0.5, -110, 0, 14)
+            pill.Size = UDim2.fromOffset(245, 28)
+            pill.Position = UDim2.new(0.5, -122, 0, 14)
             pill.BackgroundColor3 = Color3.fromRGB(16, 26, 22)
             pill.Font = Enum.Font.GothamBold
             pill.TextSize = 11
             pill.TextColor3 = Color3.fromRGB(38, 220, 145)
-            pill.Text = "Auto-Rejoin: ARMED (ON)"
+            pill.Text = "TP-Fail + Reconnect Guard: ON"
             pill.Parent = sg
             Instance.new("UICorner", pill).CornerRadius = UDim.new(0, 8)
             local st = Instance.new("UIStroke", pill)
@@ -13784,7 +13858,7 @@ do
     end
 
     -- ==========================================
-    -- 4. LOBBY-ONLY PARTIES HOOK & 1/1 SOLO LAUNCHER
+    -- 6. LOBBY-ONLY PARTIES HOOK & INSTANT 1/1 SOLO LAUNCH
     -- ==========================================
     local Parties = nil
     local MasterToggleRef = nil
@@ -13963,10 +14037,10 @@ do
     end
 
     -- ==========================================
-    -- 5. UTILITY TAB CONTROLS
+    -- 7. UTILITY TAB CONTROLS
     -- ==========================================
     if UtilityTab and type(UtilityTab.CreateToggle) == "function" then
-        UtilityTab:CreateSection("Overnight Solo AFK Rejoin (V2 Instant)")
+        UtilityTab:CreateSection("Overnight AFK V3 (TP Fail + Reconnect)")
 
         local savedTxt = State.LastDungeon
             and string.format("Saved (1/1 Solo): %s (Diff %d)", tostring(State.LastDungeon.dungeon), tonumber(State.LastDungeon.diff) or 1)
@@ -13975,13 +14049,26 @@ do
         local InfoLbl = UtilityTab:CreateLabel(savedTxt)
 
         MasterToggleRef = UtilityTab:CreateToggle({
-            Name = "Overnight Auto-Rejoin + Instant 1/1 Solo Start",
+            Name = "Overnight TP-Fail Recovery + 1/1 Solo Start",
             CurrentValue = State.Enabled,
             Callback = function(Value)
                 State.Enabled = (Value == true)
                 SaveState()
                 if State.Enabled and game.PlaceId == LOBBY_PLACE_ID and State.LastDungeon then
                     task.spawn(AutoLaunchSoloInLobby)
+                end
+            end
+        })
+
+        UtilityTab:CreateButton({
+            Name = "Test Return Lobby (Dungeon Se Test Karo)",
+            Callback = function()
+                if game.PlaceId ~= LOBBY_PLACE_ID then
+                    IsRecoveringTP = false
+                    ReturnToLobbyFromDungeon("Manual Dungeon Return Test", true)
+                else
+                    QueueBackupHub()
+                    pcall(function() TeleportService:Teleport(LOBBY_PLACE_ID, LP) end)
                 end
             end
         })
@@ -13996,29 +14083,13 @@ do
                 if InfoLbl and InfoLbl.Set then InfoLbl:Set(txt) end
             end
         })
-
-        UtilityTab:CreateButton({
-            Name = "Test Kick Rejoin (Safe Local Kick)",
-            Callback = function()
-                State.Enabled = true
-                SaveState()
-                LP:Kick("Auto-Rejoin Safe Test")
-            end
-        })
-
-        UtilityTab:CreateButton({
-            Name = "Force Rejoin Lobby Now",
-            Callback = function()
-                IsRejoining = false
-                RejoinLobby("Manual Rejoin", true)
-            end
-        })
     end
 
     if State.Enabled and game.PlaceId == LOBBY_PLACE_ID then
         task.spawn(AutoLaunchSoloInLobby)
     end
 end
+
 
 -- ==========================================
 -- AUTO EXECUTE ON TELEPORT & CONFIG LOADER
