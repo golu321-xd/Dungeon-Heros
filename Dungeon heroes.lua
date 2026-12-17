@@ -13557,11 +13557,11 @@ end
 })
 
 --====================================================================
--- DUNGEON HEROES | OVERNIGHT AUTO-REJOIN + INSTANT 1/1 SOLO LAUNCH
--- * Hard-Locked 1/1 Solo (No Strangers / No Public Queue Ever)
--- * Instant Party Launch (~0.1s after creation, Zero Wait Timer)
--- * Stranger Failsafe: Auto-Leaves if >1 Member Ever Appears
--- * Auto-Rejoins Lobby on Disconnect (277/278/279/267) or TP Fail
+-- DUNGEON HEROES | FIXED INSTANT AUTO-REJOIN + 1/1 SOLO LAUNCH (V2)
+-- * ZERO-DELAY Kick (267) & Disconnect (277/278/279) Detector First!
+-- * Never Hangs in Dungeon (Parties Only Loads in Lobby)
+-- * Shows "Auto-Rejoin: ON" Badge in Dungeon so You Know It's Armed
+-- * Includes Safe Local Kick Test Button (No Anti-Cheat Risk)
 --====================================================================
 
 do
@@ -13581,11 +13581,11 @@ do
 
     local LOBBY_PLACE_ID = 94845773826960
     local SAVE_FILE = "DH_OvernightAFK.json"
-    -- Delta ke Autoexecute folder me Main Hub link hai toh isko "" hi rehne do
+    -- Agar Delta ke Autoexecute folder me Main Hub link daal rakha hai toh isko "" hi chhodo
     local BACKUP_HUB_LOADSTRING = ""
 
     -- ==========================================
-    -- 1. PERSISTENT CONFIG (SURVIVES REJOIN)
+    -- 1. LOAD SAVED STATE IMMEDIATELY
     -- ==========================================
     local State = {
         Enabled = false,
@@ -13627,8 +13627,8 @@ do
                     State.Enabled = (dec.Enabled == true)
                     if type(dec.LastDungeon) == "table" and type(dec.LastDungeon.dungeon) == "string" then
                         State.LastDungeon = dec.LastDungeon
-                        State.LastDungeon.maxPlayers = 1 -- Force Solo always
-                        State.LastDungeon.a8 = false     -- Force No Global Queue
+                        State.LastDungeon.maxPlayers = 1
+                        State.LastDungeon.a8 = false
                     end
                 end
             end
@@ -13636,9 +13636,7 @@ do
     end
     LoadState()
 
-    -- ==========================================
-    -- 2. ANTI-AFK (BLOCK 20-MIN IDLE KICK)
-    -- ==========================================
+    -- Anti-AFK (20-min idle kick block)
     LP.Idled:Connect(function()
         pcall(function()
             VirtualUser:CaptureController()
@@ -13647,12 +13645,150 @@ do
     end)
 
     -- ==========================================
-    -- 3. AUTO-RECORD DUNGEON SETTINGS (LOCKED TO 1/1 SOLO)
+    -- 2. INSTANT 0-SECOND REJOIN ENGINE (RUNS FIRST!)
+    -- ==========================================
+    local IsRejoining = false
+    local function RejoinLobby(reason, forceNow)
+        if (not State.Enabled and not forceNow) or IsRejoining then return end
+        IsRejoining = true
+        warn("[Overnight AFK] Instant Rejoin ->", reason)
+
+        local qot = queue_on_teleport or (syn and syn.queue_on_teleport)
+        if type(qot) == "function" and BACKUP_HUB_LOADSTRING:find("http", 1, true) then
+            pcall(qot, BACKUP_HUB_LOADSTRING)
+        end
+
+        -- Attempt 1: INSTANT (0s delay) before Roblox closes transport!
+        pcall(function() GuiService:ClearError() end)
+        pcall(function() TeleportService:Teleport(LOBBY_PLACE_ID, LP) end)
+
+        -- Fast Retry Loop if first attempt didn't go through
+        task.spawn(function()
+            while State.Enabled or forceNow do
+                task.wait(4)
+                pcall(function() GuiService:ClearError() end)
+                local ok = pcall(function()
+                    TeleportService:Teleport(LOBBY_PLACE_ID, LP)
+                end)
+                if not ok then
+                    pcall(function() TeleportService:Teleport(LOBBY_PLACE_ID) end)
+                end
+            end
+            IsRejoining = false
+        end)
+    end
+
+    -- Detector 1: GuiService Error (Fires instantly on Error 267, 277, 278, 279)
+    GuiService.ErrorMessageChanged:Connect(function()
+        local msg = GuiService:GetErrorMessage()
+        if msg and msg ~= "" then
+            RejoinLobby("Error: " .. msg)
+        end
+    end)
+
+    -- Detector 2: ErrorPrompt Popup (ChildAdded + Visibility Watch)
+    task.spawn(function()
+        local promptGui = CoreGui:WaitForChild("RobloxPromptGui", 15)
+        local overlay = promptGui and promptGui:WaitForChild("promptOverlay", 15)
+        if not overlay then return end
+
+        local function hookPrompt(obj)
+            if obj and obj.Name == "ErrorPrompt" then
+                if obj:IsA("GuiObject") and obj.Visible then
+                    RejoinLobby("ErrorPrompt Active")
+                end
+                obj:GetPropertyChangedSignal("Visible"):Connect(function()
+                    if obj.Visible then
+                        RejoinLobby("ErrorPrompt Shown")
+                    end
+                end)
+            end
+        end
+
+        for _, ch in ipairs(overlay:GetChildren()) do hookPrompt(ch) end
+        overlay.ChildAdded:Connect(function(ch)
+            hookPrompt(ch)
+            if ch and ch.Name == "ErrorPrompt" then
+                RejoinLobby("ErrorPrompt Added")
+            end
+        end)
+    end)
+
+    -- Detector 3: Backup Polling Loop (Catches any reused/missed prompt every 0.5s)
+    task.spawn(function()
+        while true do
+            task.wait(0.5)
+            if State.Enabled and not IsRejoining then
+                local msg = ""
+                pcall(function() msg = GuiService:GetErrorMessage() end)
+                if msg ~= "" then
+                    RejoinLobby("Poll Error: " .. msg)
+                else
+                    local pg = CoreGui:FindFirstChild("RobloxPromptGui")
+                    local ov = pg and pg:FindFirstChild("promptOverlay")
+                    local ep = ov and ov:FindFirstChild("ErrorPrompt")
+                    if ep and ep:IsA("GuiObject") and ep.Visible then
+                        RejoinLobby("Poll ErrorPrompt")
+                    end
+                end
+            end
+        end
+    end)
+
+    -- Detector 4: Teleport Failed
+    TeleportService.TeleportInitFailed:Connect(function(plr, result, errMsg)
+        if plr == LP and State.Enabled then
+            warn("[Overnight AFK] TP Failed:", result, errMsg)
+            task.wait(2)
+            IsRejoining = false
+            RejoinLobby("TeleportInitFailed")
+        end
+    end)
+
+    -- ==========================================
+    -- 3. SMALL STATUS BADGE (CONFIRMS ARMED IN DUNGEON)
+    -- ==========================================
+    local function GetGuiParent()
+        local okH, hui = pcall(function() return gethui and gethui() end)
+        if okH and hui then return hui end
+        local okC = pcall(function() return CoreGui.Name end)
+        return okC and CoreGui or LP:WaitForChild("PlayerGui")
+    end
+
+    if State.Enabled and game.PlaceId ~= LOBBY_PLACE_ID then
+        task.spawn(function()
+            local sg = Instance.new("ScreenGui")
+            sg.Name = "DH_RejoinArmedToast"
+            sg.IgnoreGuiInset = true
+            sg.ResetOnSpawn = false
+            sg.DisplayOrder = 999990
+            sg.Parent = GetGuiParent()
+
+            local pill = Instance.new("TextLabel")
+            pill.Size = UDim2.fromOffset(220, 28)
+            pill.Position = UDim2.new(0.5, -110, 0, 14)
+            pill.BackgroundColor3 = Color3.fromRGB(16, 26, 22)
+            pill.Font = Enum.Font.GothamBold
+            pill.TextSize = 11
+            pill.TextColor3 = Color3.fromRGB(38, 220, 145)
+            pill.Text = "Auto-Rejoin: ARMED (ON)"
+            pill.Parent = sg
+            Instance.new("UICorner", pill).CornerRadius = UDim.new(0, 8)
+            local st = Instance.new("UIStroke", pill)
+            st.Color = Color3.fromRGB(38, 220, 145)
+            st.Thickness = 1.2
+
+            task.wait(3.5)
+            if sg and sg.Parent then sg:Destroy() end
+        end)
+    end
+
+    -- ==========================================
+    -- 4. LOBBY-ONLY PARTIES HOOK & 1/1 SOLO LAUNCHER
     -- ==========================================
     local Parties = nil
-    pcall(function()
-        Parties = require(RS:WaitForChild("Systems"):WaitForChild("Parties"))
-    end)
+    local MasterToggleRef = nil
+    local CancelLobbyStart = false
 
     local function LeaveCurrentPartySafe()
         pcall(function()
@@ -13665,94 +13801,33 @@ do
         end)
     end
 
-    if type(Parties) == "table" and type(Parties.CreateParty) == "function" and not Parties._DHOvernightHooked then
-        Parties._DHOvernightHooked = true
-        local origCreate = Parties.CreateParty
+    if game.PlaceId == LOBBY_PLACE_ID then
+        pcall(function()
+            local sys = RS:WaitForChild("Systems", 10)
+            local pMod = sys and sys:WaitForChild("Parties", 10)
+            if pMod then Parties = require(pMod) end
+        end)
 
-        Parties.CreateParty = function(self, pPlr, dungeonName, diff, maxPlayers, a5, a6, a7, a8)
-            if pPlr == LP and type(dungeonName) == "string" and #dungeonName > 0 then
-                State.LastDungeon = {
-                    dungeon = dungeonName,
-                    diff = tonumber(diff) or 1,
-                    maxPlayers = 1,          -- Always saved as 1/1 Solo!
-                    a5 = CleanForJSON(a5),
-                    a6 = CleanForJSON(a6),
-                    a7 = CleanForJSON(a7),
-                    a8 = false,              -- Never Global Find-Party Queue!
-                }
-                SaveState()
-            end
-            return origCreate(self, pPlr, dungeonName, diff, maxPlayers, a5, a6, a7, a8)
-        end
-    end
+        if type(Parties) == "table" and type(Parties.CreateParty) == "function" and not Parties._DHOvernightHooked then
+            Parties._DHOvernightHooked = true
+            local origCreate = Parties.CreateParty
 
-    -- ==========================================
-    -- 4. REJOIN ENGINE (DISCONNECT + TP FAIL)
-    -- ==========================================
-    local IsRejoining = false
-    local function RejoinLobby(reason)
-        if not State.Enabled or IsRejoining then return end
-        IsRejoining = true
-        warn("[Overnight AFK] Rejoining Lobby ->", reason)
-
-        local qot = queue_on_teleport or (syn and syn.queue_on_teleport)
-        if type(qot) == "function" and BACKUP_HUB_LOADSTRING:find("http", 1, true) then
-            pcall(qot, BACKUP_HUB_LOADSTRING)
-        end
-
-        while State.Enabled do
-            task.wait(4)
-            pcall(function()
-                TeleportService:Teleport(LOBBY_PLACE_ID, LP)
-            end)
-            task.wait(12)
-        end
-        IsRejoining = false
-    end
-
-    -- Detector A: Roblox ErrorPrompt Popup
-    task.spawn(function()
-        local promptGui = CoreGui:WaitForChild("RobloxPromptGui", 15)
-        local overlay = promptGui and promptGui:WaitForChild("promptOverlay", 15)
-        if not overlay then return end
-
-        local function checkPrompt(ch)
-            if ch and ch.Name == "ErrorPrompt" then
-                RejoinLobby("ErrorPrompt Disconnect")
+            Parties.CreateParty = function(self, pPlr, dungeonName, diff, maxPlayers, a5, a6, a7, a8)
+                if pPlr == LP and type(dungeonName) == "string" and #dungeonName > 0 then
+                    State.LastDungeon = {
+                        dungeon = dungeonName,
+                        diff = tonumber(diff) or 1,
+                        maxPlayers = 1,
+                        a5 = CleanForJSON(a5),
+                        a6 = CleanForJSON(a6),
+                        a7 = CleanForJSON(a7),
+                        a8 = false,
+                    }
+                    SaveState()
+                end
+                return origCreate(self, pPlr, dungeonName, diff, maxPlayers, a5, a6, a7, a8)
             end
         end
-        for _, ch in ipairs(overlay:GetChildren()) do checkPrompt(ch) end
-        overlay.ChildAdded:Connect(checkPrompt)
-    end)
-
-    -- Detector B: GuiService Error Message (277/278/279/267)
-    GuiService.ErrorMessageChanged:Connect(function()
-        if GuiService:GetErrorMessage() ~= "" then
-            RejoinLobby("GuiService Error: " .. tostring(GuiService:GetErrorMessage()))
-        end
-    end)
-
-    -- Detector C: Teleport Failed
-    TeleportService.TeleportInitFailed:Connect(function(plr, result, errMsg)
-        if plr == LP and State.Enabled then
-            warn("[Overnight AFK] TP Failed:", result, errMsg)
-            task.wait(3)
-            IsRejoining = false
-            RejoinLobby("TeleportInitFailed")
-        end
-    end)
-
-    -- ==========================================
-    -- 5. LOBBY INSTANT 1/1 SOLO LAUNCHER (3s STOP BANNER)
-    -- ==========================================
-    local MasterToggleRef = nil
-    local CancelLobbyStart = false
-
-    local function GetGuiParent()
-        local okH, hui = pcall(function() return gethui and gethui() end)
-        if okH and hui then return hui end
-        local okC = pcall(function() return CoreGui.Name end)
-        return okC and CoreGui or LP:WaitForChild("PlayerGui")
     end
 
     local function ShowLobbyCountdownBanner(dungeonText, seconds)
@@ -13839,9 +13914,7 @@ do
 
         while State.Enabled and not CancelLobbyStart and game.PlaceId == LOBBY_PLACE_ID do
             local strangerFound = false
-
             pcall(function()
-                -- Agar kisi existing party me ho toh pehle check karo
                 local token = Parties:GetPartyTokenByPlayer(LP)
                 if token then
                     local mems = Parties:GetPartyMembers(token)
@@ -13852,11 +13925,8 @@ do
                     end
                 end
 
-                -- Fresh 1/1 Solo party banao (maxPlayers = 1, FindPartyQueue = false)
                 if not token then
                     Parties:CreateParty(LP, d.dungeon, d.diff, 1, d.a5, d.a6, d.a7, false)
-
-                    -- Fast poll (0.1s) taaki bante hi instant launch ho
                     local t0 = os.clock()
                     while os.clock() - t0 < 5 do
                         token = Parties:GetPartyTokenByPlayer(LP)
@@ -13865,7 +13935,6 @@ do
                     end
                 end
 
-                -- Launch se pehle final 1/1 safety check
                 if token then
                     local mems = Parties:GetPartyMembers(token)
                     if type(mems) == "table" and #mems > 1 then
@@ -13880,7 +13949,6 @@ do
             if strangerFound then
                 task.wait(1.2)
             else
-                -- 15s wait teleport hone ke liye; na ho toh clean retry
                 for _ = 1, 15 do
                     if CancelLobbyStart or not State.Enabled or game.PlaceId ~= LOBBY_PLACE_ID then
                         if banner and banner.Parent then banner:Destroy() end
@@ -13895,10 +13963,10 @@ do
     end
 
     -- ==========================================
-    -- 6. UTILITY TAB CONTROLS
+    -- 5. UTILITY TAB CONTROLS
     -- ==========================================
     if UtilityTab and type(UtilityTab.CreateToggle) == "function" then
-        UtilityTab:CreateSection("Overnight Solo AFK Rejoin (1/1 Instant)")
+        UtilityTab:CreateSection("Overnight Solo AFK Rejoin (V2 Instant)")
 
         local savedTxt = State.LastDungeon
             and string.format("Saved (1/1 Solo): %s (Diff %d)", tostring(State.LastDungeon.dungeon), tonumber(State.LastDungeon.diff) or 1)
@@ -13930,13 +13998,19 @@ do
         })
 
         UtilityTab:CreateButton({
+            Name = "Test Kick Rejoin (Safe Local Kick)",
+            Callback = function()
+                State.Enabled = true
+                SaveState()
+                LP:Kick("Auto-Rejoin Safe Test")
+            end
+        })
+
+        UtilityTab:CreateButton({
             Name = "Force Rejoin Lobby Now",
             Callback = function()
-                local old = State.Enabled
-                State.Enabled = true
                 IsRejoining = false
-                RejoinLobby("Manual Rejoin")
-                State.Enabled = old
+                RejoinLobby("Manual Rejoin", true)
             end
         })
     end
@@ -13945,7 +14019,6 @@ do
         task.spawn(AutoLaunchSoloInLobby)
     end
 end
-
 
 -- ==========================================
 -- AUTO EXECUTE ON TELEPORT & CONFIG LOADER
