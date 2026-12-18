@@ -14161,9 +14161,10 @@ do
     end)
 
     -- ==========================================
-    -- 4. POPUP WATCHER (RECONNECT / RETRY / TP FAIL ONLY)
-    --    * NEVER touches Leave-only Kick (Error 267) -> No Freeze!
+    -- 4. POPUP WATCHER (TRY DIRECT LOBBY TP ON DISCONNECT + TP FAIL)
     -- ==========================================
+    local LastDisconnectTP = 0
+
     task.spawn(function()
         while true do
             task.wait(2.5)
@@ -14192,15 +14193,25 @@ do
                         end
                     end
 
-                    -- Case A: Disconnect popup with Reconnect / Retry button
+                    -- Case A: Disconnect popup (Error 277/278/279) -> Seedha Lobby TP try karo
                     if retryBtn then
-                        QueueBackupHub()
-                        if game.PlaceId == LOBBY_PLACE_ID then
-                            pcall(function() TeleportService:Teleport(LOBBY_PLACE_ID, LP) end)
+                        local now = os.clock()
+                        if (now - LastDisconnectTP) >= 5 then
+                            LastDisconnectTP = now
+                            QueueBackupHub()
+                            local ok = pcall(function()
+                                TeleportService:Teleport(LOBBY_PLACE_ID, LP)
+                            end)
+                            if not ok then
+                                pcall(function() TeleportService:Teleport(LOBBY_PLACE_ID) end)
+                            end
+                            -- Reconnect sirf Lobby me dabao (Dungeon me Reconnect fail hota hai)
+                            if game.PlaceId == LOBBY_PLACE_ID then
+                                TapGuiButton(retryBtn)
+                            end
                         end
-                        TapGuiButton(retryBtn)
 
-                    -- Case B: Teleport Failed popup (OK button + "teleport" in text)
+                    -- Case B: Teleport Failed popup (connection zinda hai -> server se Lobby return)
                     elseif okBtn and msgText:find("teleport") then
                         TapGuiButton(okBtn)
                         pcall(function() GuiService:ClearError() end)
@@ -14208,7 +14219,6 @@ do
                             ReturnToLobbyFromDungeon("Teleport Fail Popup")
                         end
                     end
-                    -- Case C: Kick (only "Leave" button) -> Intentionally ignored so screen never freezes
                 end)
             end
         end
