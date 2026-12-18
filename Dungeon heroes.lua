@@ -7176,7 +7176,7 @@ UtilityTab:CreateSection("Tween Mobs")
 -- =======================================================
 
                                 
-do
+ do
     local TargetTab = UtilityTab -- Agar MainTab me rakhna ho toh MainTab kar dena
 
     local Players = game:GetService("Players")
@@ -7189,9 +7189,9 @@ do
     local FLY_FIXED_SPEED     = 150 -- Fly speed hamesha 150 par locked rahegi
     local MAX_WALK_SPEED      = 500
     local WALK_STOP_DIST      = 5
-    local SLOWNET_WAIT_SEC    = 1.5 -- Kitne sec baad auto-advance shuru ho
-    local SLOWNET_ADV_SPEED   = 65  -- Slow-net glide speed (world load hone ke liye safe)
-    local SLOWNET_MAX_ADVANCE = 150 -- Max kitna aage badhega (boss clear par void rokne ke liye)
+    local SLOWNET_WAIT_SEC    = 1.0 -- Mobs na dikhein toh kitne sec baad current room ki taraf load/move kare
+    local SLOWNET_ADV_SPEED   = 75  -- Slow-net glide speed (world stream hone ke liye smooth)
+    local SLOWNET_MAX_ADVANCE = 150 -- Fallback forward limit (agar room folder bhi load na hua ho)
 
     -- State
     local AutoMobsEnabled     = false
@@ -7200,12 +7200,18 @@ do
     local FlyHeightValue      = 12
     local ManualNoclip        = false
     local SlowNetGuardEnabled = true
+    local AreaGuardEnabled    = true
 
     local FlyPos = nil
     local FlyActiveNow = false
     local FlyPlatform = nil
     local WasNoclipActive = false
     local SavedCollide = {}
+
+    -- Room Center Cache (from workspace.DungeonRooms)
+    local CachedRoomNum = nil
+    local CachedRoomPos = nil
+    local LastRoomLookupTime = 0
 
     -- Slow-Net World Load State
     local NoMobStartTime = 0
@@ -7288,10 +7294,67 @@ do
     end
 
     -- ==========================================
-    -- SLOW-NET HELPERS (STREAMING + DIRECTION)
+    -- EXACT ROOM POSITION & STREAMING HELPERS
     -- ==========================================
     local function IsInDungeon()
         return game.PlaceId ~= LOBBY_PLACE_ID
+    end
+
+    local function GetCurrentRoomNumber()
+        local r = workspace:GetAttribute("CurrentDungeonRoom")
+        return tonumber(r)
+    end
+
+    local function GetRoomCenterPos(roomNum)
+        if not roomNum then return nil end
+
+        local now = os.clock()
+        if CachedRoomNum == roomNum and CachedRoomPos and (now - LastRoomLookupTime) < 3 then
+            return CachedRoomPos
+        end
+        if CachedRoomNum == roomNum and not CachedRoomPos and (now - LastRoomLookupTime) < 1 then
+            return nil
+        end
+
+        CachedRoomNum = roomNum
+        LastRoomLookupTime = now
+        CachedRoomPos = nil
+
+        local roomsFolder = workspace:FindFirstChild("DungeonRooms")
+        if not roomsFolder then return nil end
+
+        local roomObj = roomsFolder:FindFirstChild(tostring(roomNum))
+        if not roomObj then return nil end
+
+        if roomObj:IsA("BasePart") then
+            CachedRoomPos = roomObj.Position
+            return CachedRoomPos
+        end
+
+        if roomObj:IsA("Model") then
+            local ok, cf, size = pcall(function() return roomObj:GetBoundingBox() end)
+            if ok and cf and size and size.Magnitude > 0.5 then
+                CachedRoomPos = cf.Position
+                return CachedRoomPos
+            end
+        end
+
+        -- Folder ya un-pivoted Model: parts ka center nikaalo
+        local sum = Vector3.zero
+        local count = 0
+        for _, d in ipairs(roomObj:GetDescendants()) do
+            if d:IsA("BasePart") then
+                sum = sum + d.Position
+                count = count + 1
+                if count >= 30 then break end
+            end
+        end
+        if count > 0 then
+            CachedRoomPos = sum / count
+            return CachedRoomPos
+        end
+
+        return nil
     end
 
     local function ResetSlowNetState()
@@ -7307,7 +7370,6 @@ do
     end
 
     local function GetForwardTravelDir(hrp, hum)
-        -- Agar user khud joystick daba raha hai toh wahi direction use karo
         if hum and hum.MoveDirection.Magnitude > 0.15 then
             local md = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
             if md.Magnitude > 0.1 then
@@ -7325,29 +7387,32 @@ do
         return Vector3.new(0, 0, -1)
     end
 
-    local function RequestWorldStreamAhead(originPos, dir)
+    local function RequestWorldStreamAt(pos1, pos2)
         local now = os.clock()
         if (now - LastStreamReqTime) < 1.5 then return end
         LastStreamReqTime = now
 
-        local p1 = originPos + (dir * 65)
-        local p2 = originPos + (dir * 130)
         task.spawn(function()
-            pcall(function() LP:RequestStreamAroundAsync(p1, 2) end)
-            pcall(function() LP:RequestStreamAroundAsync(p2, 2) end)
+            if pos1 then
+                pcall(function() LP:RequestStreamAroundAsync(pos1, 2) end)
+            end
+            if pos2 then
+                pcall(function() LP:RequestStreamAroundAsync(pos2, 2) end)
+            end
         end)
     end
 
-    local function HasGroundBelow(char, hrp)
-        local filter = { char }
-        if FlyPlatform and FlyPlatform.Parent then
-            table.insert(filter, FlyPlatform)
-        end
+    local function GetRayFilter(char)
+        local filter = {}
+        if char then table.insert(filter, char) end
+        if FlyPlatform and FlyPlatform.Parent then table.insert(filter, FlyPlatform) end
         local mobsFolder = workspace:FindFirstChild("Mobs")
-        if mobsFolder then
-            table.insert(filter, mobsFolder)
-        end
-        FloorRayParams.FilterDescendantsInstances = filter
+        if mobsFolder then table.insert(filter, mobsFolder) end
+        return filter
+    end
+
+    local function HasGroundBelow(char, hrp)
+        FloorRayParams.FilterDescendantsInstances = GetRayFilter(char)
         return workspace:Raycast(hrp.Position, Vector3.new(0, -16, 0), FloorRayParams) ~= nil
     end
 
@@ -7384,7 +7449,6 @@ do
         LastStuckCheckPos = nil
     end
 
-    -- Syncs run/walk animation playback speed so high speed looks like real sprinting
     local function SyncRunAnimSpeed(hum, speed)
         if not hum then return end
         local animator = hum:FindFirstChildOfClass("Animator")
@@ -7473,14 +7537,19 @@ do
     end
 
     -- ==========================================
-    -- NEAREST ALIVE MOB FINDER
+    -- EXACT AREA-WISE MOB FINDER (ZERO GUESSWORK)
+    -- Reads: workspace.CurrentDungeonRoom, mob.DungeonRoom, mob.Docile
     -- ==========================================
     local function GetNearestMob(fromPos)
         local mobsFolder = workspace:FindFirstChild("Mobs")
         if not mobsFolder then return nil, nil end
 
-        local nearestMob, nearestPos = nil, nil
-        local shortestDist = math.huge
+        local curRoom = AreaGuardEnabled and GetCurrentRoomNumber() or nil
+
+        -- Tier 1: Unlocked & Active (DungeonRoom <= CurrentDungeonRoom AND Docile == false)
+        local t1Mob, t1Pos, t1Room, t1Dist = nil, nil, math.huge, math.huge
+        -- Tier 2: Current/Earlier room fallback (agar koi mob walk-in se pehle Docile=true ho)
+        local t2Mob, t2Pos, t2Room, t2Dist = nil, nil, math.huge, math.huge
 
         for _, mob in ipairs(mobsFolder:GetChildren()) do
             if mob.Name ~= "TargetDummy" and not mob:GetAttribute("Owner") then
@@ -7494,21 +7563,51 @@ do
                 end
 
                 if alive then
+                    local mobRoom = tonumber(mob:GetAttribute("DungeonRoom"))
+                    local isDocile = (mob:GetAttribute("Docile") == true)
+
+                    -- HARD LOCK: Aage ke locked room (DungeonRoom > CurrentDungeonRoom) ko kabhi target mat karo!
+                    if curRoom ~= nil and mobRoom ~= nil and mobRoom > curRoom then
+                        continue
+                    end
+
                     local mPart = mob:FindFirstChild("HumanoidRootPart") or mob.PrimaryPart or mob:FindFirstChildWhichIsA("BasePart")
                     if mPart then
                         local pos = mPart.Position
-                        local d = (pos - fromPos).Magnitude
-                        if d < shortestDist then
-                            shortestDist = d
-                            nearestMob = mob
-                            nearestPos = pos
+                        local dist = (pos - fromPos).Magnitude
+                        local effRoom = mobRoom or (curRoom or 0)
+
+                        if not isDocile then
+                            -- Pehle lower room finish karo, same room me sabse paas wala mob
+                            if effRoom < t1Room or (effRoom == t1Room and dist < t1Dist) then
+                                t1Room = effRoom
+                                t1Dist = dist
+                                t1Mob = mob
+                                t1Pos = pos
+                            end
+                        else
+                            -- Agar curRoom ke andar hi mob temporarily Docile hai (future room already skipped)
+                            if (curRoom == nil) or (mobRoom ~= nil and mobRoom <= curRoom) then
+                                if effRoom < t2Room or (effRoom == t2Room and dist < t2Dist) then
+                                    t2Room = effRoom
+                                    t2Dist = dist
+                                    t2Mob = mob
+                                    t2Pos = pos
+                                end
+                            end
                         end
                     end
                 end
             end
         end
 
-        return nearestMob, nearestPos
+        if t1Mob then
+            return t1Mob, t1Pos
+        end
+        if t2Mob then
+            return t2Mob, t2Pos
+        end
+        return nil, nil
     end
 
     -- ==========================================
@@ -7518,8 +7617,7 @@ do
         if math.abs(toPos.Y - fromPos.Y) > 6 then
             return false
         end
-        local mobsFolder = workspace:FindFirstChild("Mobs")
-        LOSRayParams.FilterDescendantsInstances = mobsFolder and { char, mobsFolder } or { char }
+        LOSRayParams.FilterDescendantsInstances = GetRayFilter(char)
 
         local vec = toPos - fromPos
         if vec.Magnitude < 2 then return true end
@@ -7620,7 +7718,6 @@ do
             RestoreCollision()
         end
 
-        -- Enforce WalkSpeed + real physics velocity right before simulation
         if AutoMobsEnabled and AutoMobsMode == "Walk" and WalkMovingNow and char then
             local hum = char:FindFirstChildOfClass("Humanoid")
             local hrp = char:FindFirstChild("HumanoidRootPart")
@@ -7663,7 +7760,6 @@ do
         local dt = math.min(rawDt, 0.05)
         local targetMob, mobPos = GetNearestMob(hrp.Position)
 
-        -- Track dungeon forward direction whenever traveling >25 studs to next pack/room
         if mobPos then
             local flatTo = Vector3.new(mobPos.X - hrp.Position.X, 0, mobPos.Z - hrp.Position.Z)
             if flatTo.Magnitude > 25 then
@@ -7675,7 +7771,7 @@ do
         end
 
         -- ======================================
-        -- FLY MODE (WITH SLOW-NET ANTI-FALL + AUTO-LOAD)
+        -- FLY MODE (EXACT ROOM-LOCK + EXACT ROOM WORLD-LOADER)
         -- ======================================
         if AutoMobsMode == "Fly" then
             if WalkMovingNow then
@@ -7684,7 +7780,6 @@ do
             end
 
             if not mobPos then
-                -- Slow-Net Guard active inside Dungeon: NEVER drop to ground, stream & glide ahead!
                 if SlowNetGuardEnabled and IsInDungeon() then
                     local now = os.clock()
                     if NoMobStartTime == 0 then
@@ -7701,28 +7796,55 @@ do
                         FlyPos = hrp.Position
                     end
 
-                    local travelDir = GetForwardTravelDir(hrp, hum)
-                    RequestWorldStreamAhead(FlyPos, travelDir)
+                    local curRoom = GetCurrentRoomNumber()
+                    local remMobs = tonumber(workspace:GetAttribute("NumMobsInRoomRemaining"))
+                    local roomPos = curRoom and GetRoomCenterPos(curRoom) or nil
 
-                    -- 1.5s tak mob na dikhe toh aage glide karo taaki agla room load ho
-                    if (now - NoMobStartTime) >= SLOWNET_WAIT_SEC and AdvancedDist < SLOWNET_MAX_ADVANCE then
-                        local step = math.min(SLOWNET_ADV_SPEED * dt, SLOWNET_MAX_ADVANCE - AdvancedDist)
-                        FlyPos = FlyPos + (travelDir * step)
-                        AdvancedDist = AdvancedDist + step
+                    -- Agar current room me mobs bache hain par slow net se load nahi hue -> seedha us room pe jao!
+                    if roomPos and (remMobs == nil or remMobs > 0) then
+                        RequestWorldStreamAt(roomPos, nil)
+                        if (now - NoMobStartTime) >= SLOWNET_WAIT_SEC then
+                            local goal = Vector3.new(roomPos.X, roomPos.Y + FlyHeightValue, roomPos.Z)
+                            local diff = goal - FlyPos
+                            if diff.Magnitude > 8 then
+                                local step = math.min(SLOWNET_ADV_SPEED * dt, diff.Magnitude)
+                                FlyPos = FlyPos + (diff.Unit * step)
+                            end
+                        end
+                        ShowPlatformUnder(FlyPos, char, hum, hrp, false)
+                        local lookPt = Vector3.new(roomPos.X, FlyPos.Y, roomPos.Z)
+                        if (lookPt - FlyPos).Magnitude > 0.5 then
+                            hrp.CFrame = CFrame.lookAt(FlyPos, lookPt)
+                        end
+                    elseif remMobs == 0 then
+                        -- Room clear ho chuka hai (ya boss khatam) -> safe hold, void me mat bhaago
+                        local nextRoomPos = curRoom and GetRoomCenterPos(curRoom + 1) or nil
+                        if nextRoomPos then
+                            RequestWorldStreamAt(nextRoomPos, nil)
+                        end
+                        ShowPlatformUnder(FlyPos, char, hum, hrp, false)
+                        hrp.CFrame = CFrame.new(FlyPos) * hrp.CFrame.Rotation
+                    else
+                        -- Fallback: agar DungeonRooms folder bhi stream nahi hua toh aage stream + glide karo
+                        local travelDir = GetForwardTravelDir(hrp, hum)
+                        RequestWorldStreamAt(FlyPos + travelDir * 65, FlyPos + travelDir * 130)
+                        if (now - NoMobStartTime) >= SLOWNET_WAIT_SEC and AdvancedDist < SLOWNET_MAX_ADVANCE then
+                            local step = math.min(SLOWNET_ADV_SPEED * dt, SLOWNET_MAX_ADVANCE - AdvancedDist)
+                            FlyPos = FlyPos + (travelDir * step)
+                            AdvancedDist = AdvancedDist + step
+                        end
+                        ShowPlatformUnder(FlyPos, char, hum, hrp, false)
+                        hrp.CFrame = CFrame.lookAt(FlyPos, FlyPos + travelDir)
                     end
 
-                    ShowPlatformUnder(FlyPos, char, hum, hrp, false)
-                    hrp.CFrame = CFrame.lookAt(FlyPos, FlyPos + travelDir)
                     hrp.AssemblyLinearVelocity = Vector3.zero
                     hrp.AssemblyAngularVelocity = Vector3.zero
-
                     if hum:GetState() == Enum.HumanoidStateType.Freefall then
                         hum:ChangeState(Enum.HumanoidStateType.Running)
                     end
                     return
                 end
 
-                -- Lobby ya guard OFF hone par normal release
                 if FlyActiveNow or FlyPos ~= nil then
                     ReleaseFlyToGround()
                 end
@@ -7768,7 +7890,7 @@ do
             end
 
         -- ======================================
-        -- WALK MODE (FULL SLIDER SPEED + SLOW-NET ANTI-VOID & AUTO-LOAD)
+        -- WALK MODE (EXACT ROOM-LOCK + EXACT ROOM WORLD-LOADER)
         -- ======================================
         else
             if FlyActiveNow or FlyPos ~= nil then
@@ -7786,7 +7908,6 @@ do
                         WalkSafeY = hrp.Position.Y
                     end
 
-                    -- Agar slow net ki wajah se neeche ka floor load nahi hua toh invisible bridge lagao
                     if not HasGroundBelow(char, hrp) then
                         WalkVoidFloorActive = true
                         ShowPlatformUnder(Vector3.new(hrp.Position.X, WalkSafeY, hrp.Position.Z), char, hum, hrp, true)
@@ -7800,17 +7921,29 @@ do
                         WalkSafeY = hrp.Position.Y
                     end
 
-                    local travelDir = GetForwardTravelDir(hrp, hum)
-                    RequestWorldStreamAhead(hrp.Position, travelDir)
+                    local curRoom = GetCurrentRoomNumber()
+                    local remMobs = tonumber(workspace:GetAttribute("NumMobsInRoomRemaining"))
+                    local roomPos = curRoom and GetRoomCenterPos(curRoom) or nil
 
-                    -- 1.5s tak mob na dikhe toh khud aage badh kar next room load karwao
-                    if (now - NoMobStartTime) >= SLOWNET_WAIT_SEC and AdvancedDist < SLOWNET_MAX_ADVANCE then
-                        if (now - LastWalkAdvTime) >= 0.3 then
+                    if roomPos and (remMobs == nil or remMobs > 0) then
+                        RequestWorldStreamAt(roomPos, nil)
+                        if (now - NoMobStartTime) >= SLOWNET_WAIT_SEC and (now - LastWalkAdvTime) >= 0.3 then
                             LastWalkAdvTime = now
-                            local step = math.min(18, SLOWNET_MAX_ADVANCE - AdvancedDist)
-                            AdvancedDist = AdvancedDist + step
-                            local nextPt = hrp.Position + (travelDir * step)
-                            hum:MoveTo(Vector3.new(nextPt.X, WalkSafeY or hrp.Position.Y, nextPt.Z))
+                            if (roomPos - hrp.Position).Magnitude > 14 then
+                                hum:MoveTo(roomPos)
+                            end
+                        end
+                    elseif remMobs ~= 0 then
+                        local travelDir = GetForwardTravelDir(hrp, hum)
+                        RequestWorldStreamAt(hrp.Position + travelDir * 65, hrp.Position + travelDir * 130)
+                        if (now - NoMobStartTime) >= SLOWNET_WAIT_SEC and AdvancedDist < SLOWNET_MAX_ADVANCE then
+                            if (now - LastWalkAdvTime) >= 0.3 then
+                                LastWalkAdvTime = now
+                                local step = math.min(18, SLOWNET_MAX_ADVANCE - AdvancedDist)
+                                AdvancedDist = AdvancedDist + step
+                                local nextPt = hrp.Position + (travelDir * step)
+                                hum:MoveTo(Vector3.new(nextPt.X, WalkSafeY or hrp.Position.Y, nextPt.Z))
+                            end
                         end
                     elseif WalkMovingNow or #CurrentWaypoints > 0 then
                         ClearWalkPath()
@@ -7830,7 +7963,6 @@ do
             local flatToMob = Vector3.new(mobPos.X - curPos.X, 0, mobPos.Z - curPos.Z)
             local flatDistToMob = flatToMob.Magnitude
 
-            -- Stop cleanly right next to mob
             if flatDistToMob <= WALK_STOP_DIST and math.abs(mobPos.Y - curPos.Y) < 10 then
                 if WalkMovingNow then
                     StopWalkingCleanly(hum, hrp)
@@ -7849,7 +7981,6 @@ do
             local moveTargetPos = mobPos
             local needJump = false
 
-            -- 1. Direct Line-of-Sight: run straight to mob at FULL slider speed
             if HasClearLineOfSight(char, curPos, mobPos) then
                 if #CurrentWaypoints > 0 then
                     table.clear(CurrentWaypoints)
@@ -7857,7 +7988,6 @@ do
                 end
                 moveTargetPos = mobPos
             else
-                -- 2. Wall / corner / stairs: forward-only Pathfinding
                 local needPath = (PathTargetMob ~= targetMob)
                     or (not LastPathTargetPos)
                     or ((mobPos - LastPathTargetPos).Magnitude > 14)
@@ -7897,7 +8027,6 @@ do
                 end
             end
 
-            -- 3. Prevent single-frame overshoot right at the mob
             local remToMob = math.max(0, flatDistToMob - WALK_STOP_DIST)
             local noOvershootCap = math.max(24, remToMob / 0.07)
             local effectiveSpeed = math.min(maxSpeed, noOvershootCap)
@@ -7913,7 +8042,6 @@ do
             ApplyWalkSpeed(hum, effectiveSpeed)
             SyncRunAnimSpeed(hum, effectiveSpeed)
 
-            -- 4. Native MoveTo for real leg animation & turning + real physics velocity push
             hum:MoveTo(moveTargetPos)
             if ActiveMoveDir.Magnitude > 0.05 then
                 local vel = hrp.AssemblyLinearVelocity
@@ -7924,7 +8052,6 @@ do
                 )
             end
 
-            -- 5. Anti-stuck watchdog
             local now = os.clock()
             if not LastStuckCheckPos then
                 LastStuckCheckPos = curPos
@@ -7946,6 +8073,8 @@ do
 
     LP.CharacterAdded:Connect(function()
         ResetSlowNetState()
+        CachedRoomNum = nil
+        CachedRoomPos = nil
         LastProgressDir = nil
         FlyPos = nil
         FlyActiveNow = false
@@ -7978,7 +8107,17 @@ do
     })
 
     TargetTab:CreateToggle({
-        Name = "Slow-Net Anti-Fall & Auto-Load",
+        Name = "Exact Room Lock (Area-Wise Clear)",
+        CurrentValue = true,
+        Flag = "SidAreaLockGuard",
+        Callback = function(Value)
+            AreaGuardEnabled = (Value == true)
+            ClearWalkPath()
+        end
+    })
+
+    TargetTab:CreateToggle({
+        Name = "Slow-Net Anti-Fall & Exact Room Loader",
         CurrentValue = true,
         Flag = "SidSlowNetGuard",
         Callback = function(Value)
@@ -8072,7 +8211,7 @@ do
     })
 end
 
-
+                
 
 --====================================================
 -- DUNGEON HEROES | AUTO SKILL AURA + SELECTIVE SPAM (FIXED)
