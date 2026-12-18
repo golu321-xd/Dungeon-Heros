@@ -6520,158 +6520,214 @@ end
 
 MainTab:CreateSection("Combat")
 
+
 local CONFIG = {
-KillRange = 200,
-AttackSpeed = 0.15
+    KillRange = 200,
+    AttackSpeed = 0.15
 }
 
 local KillEnabled = false
 local DuelEnabled = false
+local KillSession = 0
+local DuelSession = 0
 
 local Players = game:GetService("Players")
 local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local Stats = game:GetService("Stats")
 local LocalPlayer = Players.LocalPlayer
 
 local PlayerAttackRemote = ReplicatedStorage:WaitForChild("Remotes"):WaitForChild("PlayerAttack")
 
--- 1. Mobs Kill Aura Function (TargetDummy Exception)
-local function Kill()
-task.spawn(function()
-while KillEnabled do
-task.wait()
+-- ==========================================
+-- PING + LAG FREEZE SAFE GUARD (ANTI-KICK)
+-- ==========================================
+local PauseUntil = 0
+local LastAttackFire = 0
+local LastPing = 0
 
-local Character = LocalPlayer.Character  
-        local HRP = Character and Character:FindFirstChild("HumanoidRootPart")  
-        local MobsFolder = workspace:FindFirstChild("Mobs")  
-
-        if HRP and MobsFolder then  
-            local Targets = {}  
-
-            for _, Mob in ipairs(MobsFolder:GetChildren()) do  
-                -- Ignore TargetDummy  
-                if Mob.Name ~= "TargetDummy" then  
-
-                    local MobHRP = Mob:FindFirstChild("HumanoidRootPart")  
-                    local HP = Mob:GetAttribute("HP")  
-
-                    if MobHRP and HP ~= "0" and HP ~= 0  
-                    and not Mob:GetAttribute("Owner")  
-                    and (MobHRP.Position - HRP.Position).Magnitude <= CONFIG.KillRange then  
-                        table.insert(Targets, Mob)  
-                    end  
-                end  
-            end  
-
-            for i = 1, 10 do  
-                if not KillEnabled then break end  
-                if #Targets > 0 then  
-                    PlayerAttackRemote:FireServer(Targets)  
-                end  
-                task.wait(CONFIG.AttackSpeed)  
-            end  
-        end  
-    end  
+-- Game/Net freeze (>0.35s) aate hi 1.5s pause taaki calls jama na hon
+RunService.Heartbeat:Connect(function(dt)
+    if dt > 0.35 then
+        PauseUntil = math.max(PauseUntil, os.clock() + 1.5)
+    end
 end)
 
+local function CanFireAttack()
+    local now = os.clock()
+    if now < PauseUntil then
+        return false
+    end
+
+    local ping = 0
+    pcall(function()
+        ping = Stats.Network.ServerStatsItem["Data Ping"]:GetValue()
+    end)
+
+    -- High ping (>380ms) ya achanak +150ms spike par 1.2s pause
+    if ping > 380 or (LastPing > 0 and (ping - LastPing) > 150) then
+        PauseUntil = now + 1.2
+        LastPing = ping
+        return false
+    end
+    LastPing = ping
+
+    -- Hard rate lock: Kill + Duel dono milakar bhi AttackSpeed se tez fire nahi honge
+    local minDelay = math.max(CONFIG.AttackSpeed or 0.15, 0.01)
+    if (now - LastAttackFire) < minDelay then
+        return false
+    end
+
+    LastAttackFire = now
+    return true
+end
+
+-- 1. Mobs Kill Aura Function (TargetDummy Exception)
+local function Kill()
+    KillSession = KillSession + 1
+    local mySession = KillSession
+
+    task.spawn(function()
+        while KillEnabled and KillSession == mySession do
+            task.wait()
+
+            local Character = LocalPlayer.Character
+            local HRP = Character and Character:FindFirstChild("HumanoidRootPart")
+            local MobsFolder = workspace:FindFirstChild("Mobs")
+
+            if HRP and MobsFolder then
+                local Targets = {}
+
+                for _, Mob in ipairs(MobsFolder:GetChildren()) do
+                    -- Ignore TargetDummy
+                    if Mob.Name ~= "TargetDummy" then
+                        local MobHRP = Mob:FindFirstChild("HumanoidRootPart")
+                        local HP = Mob:GetAttribute("HP")
+
+                        if MobHRP and HP ~= "0" and HP ~= 0
+                        and not Mob:GetAttribute("Owner")
+                        and (MobHRP.Position - HRP.Position).Magnitude <= CONFIG.KillRange then
+                            table.insert(Targets, Mob)
+                        end
+                    end
+                end
+
+                for i = 1, 10 do
+                    if not KillEnabled or KillSession ~= mySession then break end
+                    if #Targets > 0 and CanFireAttack() then
+                        PlayerAttackRemote:FireServer(Targets)
+                    end
+                    task.wait(CONFIG.AttackSpeed)
+                end
+            end
+        end
+    end)
 end
 
 -- 2. Players Duel Aura Function (Original Logic)
 local function DuelKill()
-task.spawn(function()
-while DuelEnabled do
-task.wait()
+    DuelSession = DuelSession + 1
+    local mySession = DuelSession
 
-local Character = LocalPlayer.Character  
-        local HRP = Character and Character:FindFirstChild("HumanoidRootPart")  
+    task.spawn(function()
+        while DuelEnabled and DuelSession == mySession do
+            task.wait()
 
-        if HRP then  
-            local Targets = {}  
+            local Character = LocalPlayer.Character
+            local HRP = Character and Character:FindFirstChild("HumanoidRootPart")
 
-            for _, Player in ipairs(Players:GetPlayers()) do  
-                if Player ~= LocalPlayer and Player.Character then  
-                    local TargetChar = Player.Character  
-                    local TargetHRP = TargetChar:FindFirstChild("HumanoidRootPart")  
-                    local Humanoid = TargetChar:FindFirstChildOfClass("Humanoid")  
-                    local HPAttr = TargetChar:GetAttribute("HP")  
+            if HRP then
+                local Targets = {}
 
-                    local IsAlive = (Humanoid and Humanoid.Health > 0) or (HPAttr and HPAttr ~= "0" and HPAttr ~= 0)  
-                    if Humanoid == nil and HPAttr == nil then  
-                        IsAlive = true  
-                    end  
+                for _, Player in ipairs(Players:GetPlayers()) do
+                    if Player ~= LocalPlayer and Player.Character then
+                        local TargetChar = Player.Character
+                        local TargetHRP = TargetChar:FindFirstChild("HumanoidRootPart")
+                        local Humanoid = TargetChar:FindFirstChildOfClass("Humanoid")
+                        local HPAttr = TargetChar:GetAttribute("HP")
 
-                    if TargetHRP and IsAlive and (TargetHRP.Position - HRP.Position).Magnitude <= CONFIG.KillRange then  
-                        table.insert(Targets, TargetChar)  
-                    end  
-                end  
-            end  
+                        local IsAlive = (Humanoid and Humanoid.Health > 0) or (HPAttr and HPAttr ~= "0" and HPAttr ~= 0)
+                        if Humanoid == nil and HPAttr == nil then
+                            IsAlive = true
+                        end
 
-            for i = 1, 10 do  
-                if not DuelEnabled then break end  
-                if #Targets > 0 then  
-                    local args = {  
-                        Targets  
-                    }  
-                    PlayerAttackRemote:FireServer(unpack(args))  
-                end  
-                task.wait(CONFIG.AttackSpeed)  
-            end  
-        end  
-    end  
-end)
+                        if TargetHRP and IsAlive and (TargetHRP.Position - HRP.Position).Magnitude <= CONFIG.KillRange then
+                            table.insert(Targets, TargetChar)
+                        end
+                    end
+                end
 
+                for i = 1, 10 do
+                    if not DuelEnabled or DuelSession ~= mySession then break end
+                    if #Targets > 0 and CanFireAttack() then
+                        local args = {
+                            Targets
+                        }
+                        PlayerAttackRemote:FireServer(unpack(args))
+                    end
+                    task.wait(CONFIG.AttackSpeed)
+                end
+            end
+        end
+    end)
 end
 
 -- Kill Aura Toggle (For Mobs)
 MainTab:CreateToggle({
-Name = "Kill Aura",
-CurrentValue = false,
-Flag = "KillAura",
-Callback = function(Value)
-KillEnabled = Value
-if Value then
-Kill()
-end
-end
+    Name = "Kill Aura",
+    CurrentValue = false,
+    Flag = "KillAura",
+    Callback = function(Value)
+        KillEnabled = Value
+        if Value then
+            Kill()
+        else
+            KillSession = KillSession + 1
+        end
+    end
 })
 
 -- Duel Aura Toggle (For Players)
 MainTab:CreateToggle({
-Name = "Duel Aura",
-CurrentValue = false,
-Flag = "DuelAura",
-Callback = function(Value)
-DuelEnabled = Value
-if Value then
-DuelKill()
-end
-end
+    Name = "Duel Aura",
+    CurrentValue = false,
+    Flag = "DuelAura",
+    Callback = function(Value)
+        DuelEnabled = Value
+        if Value then
+            DuelKill()
+        else
+            DuelSession = DuelSession + 1
+        end
+    end
 })
 
 -- Kill Range Slider (Works for both)
 MainTab:CreateSlider({
-Name = "Kill Range",
-Range = {10, 200},
-Increment = 5,
-Suffix = "Studs",
-CurrentValue = 200,
-Flag = "KillRange",
-Callback = function(Value)
-CONFIG.KillRange = Value
-end
+    Name = "Kill Range",
+    Range = {10, 200},
+    Increment = 5,
+    Suffix = "Studs",
+    CurrentValue = 200,
+    Flag = "KillRange",
+    Callback = function(Value)
+        CONFIG.KillRange = Value
+    end
 })
 
 -- Attack Speed Slider (Works for both)
 MainTab:CreateSlider({
-Name = "Attack Speed (Use Only Default)",
-Range = {0.01, 1},
-Increment = 0.01,
-Suffix = "Seconds",
-CurrentValue = 0.15,
-Flag = "AttackSpeed",
-Callback = function(Value)
-CONFIG.AttackSpeed = Value
-end
+    Name = "Attack Speed (Use Only Default)",
+    Range = {0.01, 1},
+    Increment = 0.01,
+    Suffix = "Seconds",
+    CurrentValue = 0.15,
+    Flag = "AttackSpeed",
+    Callback = function(Value)
+        CONFIG.AttackSpeed = Value
+    end
 })
+
 
 do
 -- ================= Pet Ara =======================
