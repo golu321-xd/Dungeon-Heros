@@ -7173,7 +7173,9 @@ UtilityTab:CreateSection("Tween Mobs")
 --   + Physics Velocity Assist (No CFrame Teleport / No Wall Bounce)
 --   + Smart Anti-Overshoot Stop (Never Runs Past Mob & Backtracks)
 -- * Separate Noclip Toggle: Default OFF, NO Flag
---====================================================
+-- =======================================================
+
+                                
 do
     local TargetTab = UtilityTab -- Agar MainTab me rakhna ho toh MainTab kar dena
 
@@ -7183,22 +7185,36 @@ do
     local LP = Players.LocalPlayer
 
     -- Constants
-    local FLY_FIXED_SPEED = 150 -- Fly speed hamesha 150 par locked rahegi
-    local MAX_WALK_SPEED  = 500
-    local WALK_STOP_DIST  = 5
+    local LOBBY_PLACE_ID      = 94845773826960
+    local FLY_FIXED_SPEED     = 150 -- Fly speed hamesha 150 par locked rahegi
+    local MAX_WALK_SPEED      = 500
+    local WALK_STOP_DIST      = 5
+    local SLOWNET_WAIT_SEC    = 1.5 -- Kitne sec baad auto-advance shuru ho
+    local SLOWNET_ADV_SPEED   = 65  -- Slow-net glide speed (world load hone ke liye safe)
+    local SLOWNET_MAX_ADVANCE = 150 -- Max kitna aage badhega (boss clear par void rokne ke liye)
 
     -- State
-    local AutoMobsEnabled = false
-    local AutoMobsMode    = "Walk" -- "Walk" | "Fly"
-    local WalkSpeedValue  = 80
-    local FlyHeightValue  = 12
-    local ManualNoclip    = false
+    local AutoMobsEnabled     = false
+    local AutoMobsMode        = "Walk" -- "Walk" | "Fly"
+    local WalkSpeedValue      = 80
+    local FlyHeightValue      = 12
+    local ManualNoclip        = false
+    local SlowNetGuardEnabled = true
 
     local FlyPos = nil
     local FlyActiveNow = false
     local FlyPlatform = nil
     local WasNoclipActive = false
     local SavedCollide = {}
+
+    -- Slow-Net World Load State
+    local NoMobStartTime = 0
+    local LastStreamReqTime = 0
+    local LastWalkAdvTime = 0
+    local AdvancedDist = 0
+    local LastProgressDir = nil
+    local WalkSafeY = nil
+    local WalkVoidFloorActive = false
 
     -- Walk State
     local DefaultWalkSpeed = nil
@@ -7223,8 +7239,13 @@ do
     LOSRayParams.IgnoreWater = true
     LOSRayParams.RespectCanCollide = true
 
+    local FloorRayParams = RaycastParams.new()
+    FloorRayParams.FilterType = Enum.RaycastFilterType.Exclude
+    FloorRayParams.IgnoreWater = true
+    FloorRayParams.RespectCanCollide = true
+
     -- ==========================================
-    -- PLATFORM HELPER (FLY MODE - UNCHANGED)
+    -- PLATFORM HELPER (FLY + ANTI-FALL)
     -- ==========================================
     local function GetOrCreatePlatform()
         if FlyPlatform and FlyPlatform.Parent then
@@ -7235,7 +7256,7 @@ do
 
         local p = Instance.new("Part")
         p.Name = "SidAutoMobsPlatform"
-        p.Size = Vector3.new(10, 1, 10)
+        p.Size = Vector3.new(12, 1, 12)
         p.Anchored = true
         p.CanCollide = false
         p.CanQuery = true
@@ -7249,12 +7270,12 @@ do
         return p
     end
 
-    local function ShowPlatformUnder(pos, char, hum, hrp)
+    local function ShowPlatformUnder(pos, char, hum, hrp, invisible)
         local p = GetOrCreatePlatform()
         local hipOffset = (hum and hum.HipHeight or 2) + (hrp and (hrp.Size.Y * 0.5) or 1)
         p.CanCollide = true
         p.CanQuery = true
-        p.Transparency = 0.55
+        p.Transparency = invisible and 1 or 0.55
         p.CFrame = CFrame.new(pos.X, pos.Y - hipOffset - (p.Size.Y * 0.5), pos.Z)
     end
 
@@ -7264,6 +7285,70 @@ do
             FlyPlatform.Transparency = 1
             FlyPlatform.CFrame = CFrame.new(0, -5000, 0)
         end
+    end
+
+    -- ==========================================
+    -- SLOW-NET HELPERS (STREAMING + DIRECTION)
+    -- ==========================================
+    local function IsInDungeon()
+        return game.PlaceId ~= LOBBY_PLACE_ID
+    end
+
+    local function ResetSlowNetState()
+        NoMobStartTime = 0
+        AdvancedDist = 0
+        WalkSafeY = nil
+        if WalkVoidFloorActive then
+            WalkVoidFloorActive = false
+            if not FlyActiveNow then
+                HidePlatform()
+            end
+        end
+    end
+
+    local function GetForwardTravelDir(hrp, hum)
+        -- Agar user khud joystick daba raha hai toh wahi direction use karo
+        if hum and hum.MoveDirection.Magnitude > 0.15 then
+            local md = Vector3.new(hum.MoveDirection.X, 0, hum.MoveDirection.Z)
+            if md.Magnitude > 0.1 then
+                LastProgressDir = md.Unit
+                return LastProgressDir
+            end
+        end
+        if LastProgressDir and LastProgressDir.Magnitude > 0.1 then
+            return LastProgressDir
+        end
+        local look = Vector3.new(hrp.CFrame.LookVector.X, 0, hrp.CFrame.LookVector.Z)
+        if look.Magnitude > 0.1 then
+            return look.Unit
+        end
+        return Vector3.new(0, 0, -1)
+    end
+
+    local function RequestWorldStreamAhead(originPos, dir)
+        local now = os.clock()
+        if (now - LastStreamReqTime) < 1.5 then return end
+        LastStreamReqTime = now
+
+        local p1 = originPos + (dir * 65)
+        local p2 = originPos + (dir * 130)
+        task.spawn(function()
+            pcall(function() LP:RequestStreamAroundAsync(p1, 2) end)
+            pcall(function() LP:RequestStreamAroundAsync(p2, 2) end)
+        end)
+    end
+
+    local function HasGroundBelow(char, hrp)
+        local filter = { char }
+        if FlyPlatform and FlyPlatform.Parent then
+            table.insert(filter, FlyPlatform)
+        end
+        local mobsFolder = workspace:FindFirstChild("Mobs")
+        if mobsFolder then
+            table.insert(filter, mobsFolder)
+        end
+        FloorRayParams.FilterDescendantsInstances = filter
+        return workspace:Raycast(hrp.Position, Vector3.new(0, -16, 0), FloorRayParams) ~= nil
     end
 
     -- ==========================================
@@ -7299,7 +7384,7 @@ do
         LastStuckCheckPos = nil
     end
 
-    -- Syncs run/walk animation playback speed so high speed looks like real sprinting (no slow sliding)
+    -- Syncs run/walk animation playback speed so high speed looks like real sprinting
     local function SyncRunAnimSpeed(hum, speed)
         if not hum then return end
         local animator = hum:FindFirstChildOfClass("Animator")
@@ -7378,6 +7463,7 @@ do
     end
 
     local function StopAllAutoMovement()
+        ResetSlowNetState()
         ReleaseFlyToGround()
         ClearWalkPath()
         local char = LP.Character
@@ -7514,7 +7600,6 @@ do
 
     -- ==========================================
     -- PRE-PHYSICS LOOP (Stepped): NOCLIP + SPEED OVERRIDE
-    -- Runs right BEFORE Roblox physics so WalkspeedManager can't cap speed!
     -- ==========================================
     RunService.Stepped:Connect(function()
         local active = IsNoclipActive()
@@ -7567,6 +7652,7 @@ do
         local hrp = char and char:FindFirstChild("HumanoidRootPart")
         local hum = char and char:FindFirstChildOfClass("Humanoid")
         if not (hrp and hum) or hum.Health <= 0 then
+            ResetSlowNetState()
             ReleaseFlyToGround()
             ClearWalkPath()
             WalkMovingNow = false
@@ -7577,8 +7663,19 @@ do
         local dt = math.min(rawDt, 0.05)
         local targetMob, mobPos = GetNearestMob(hrp.Position)
 
+        -- Track dungeon forward direction whenever traveling >25 studs to next pack/room
+        if mobPos then
+            local flatTo = Vector3.new(mobPos.X - hrp.Position.X, 0, mobPos.Z - hrp.Position.Z)
+            if flatTo.Magnitude > 25 then
+                LastProgressDir = flatTo.Unit
+            end
+            if NoMobStartTime ~= 0 or WalkVoidFloorActive then
+                ResetSlowNetState()
+            end
+        end
+
         -- ======================================
-        -- FLY MODE (UNCHANGED - PERFECT PLATFORM GLIDE)
+        -- FLY MODE (WITH SLOW-NET ANTI-FALL + AUTO-LOAD)
         -- ======================================
         if AutoMobsMode == "Fly" then
             if WalkMovingNow then
@@ -7587,6 +7684,45 @@ do
             end
 
             if not mobPos then
+                -- Slow-Net Guard active inside Dungeon: NEVER drop to ground, stream & glide ahead!
+                if SlowNetGuardEnabled and IsInDungeon() then
+                    local now = os.clock()
+                    if NoMobStartTime == 0 then
+                        NoMobStartTime = now
+                        AdvancedDist = 0
+                    end
+
+                    if hum.PlatformStand then
+                        hum.PlatformStand = false
+                    end
+
+                    FlyActiveNow = true
+                    if not FlyPos or (hrp.Position - FlyPos).Magnitude > 80 then
+                        FlyPos = hrp.Position
+                    end
+
+                    local travelDir = GetForwardTravelDir(hrp, hum)
+                    RequestWorldStreamAhead(FlyPos, travelDir)
+
+                    -- 1.5s tak mob na dikhe toh aage glide karo taaki agla room load ho
+                    if (now - NoMobStartTime) >= SLOWNET_WAIT_SEC and AdvancedDist < SLOWNET_MAX_ADVANCE then
+                        local step = math.min(SLOWNET_ADV_SPEED * dt, SLOWNET_MAX_ADVANCE - AdvancedDist)
+                        FlyPos = FlyPos + (travelDir * step)
+                        AdvancedDist = AdvancedDist + step
+                    end
+
+                    ShowPlatformUnder(FlyPos, char, hum, hrp, false)
+                    hrp.CFrame = CFrame.lookAt(FlyPos, FlyPos + travelDir)
+                    hrp.AssemblyLinearVelocity = Vector3.zero
+                    hrp.AssemblyAngularVelocity = Vector3.zero
+
+                    if hum:GetState() == Enum.HumanoidStateType.Freefall then
+                        hum:ChangeState(Enum.HumanoidStateType.Running)
+                    end
+                    return
+                end
+
+                -- Lobby ya guard OFF hone par normal release
                 if FlyActiveNow or FlyPos ~= nil then
                     ReleaseFlyToGround()
                 end
@@ -7614,7 +7750,7 @@ do
                 FlyPos = goalPos
             end
 
-            ShowPlatformUnder(FlyPos, char, hum, hrp)
+            ShowPlatformUnder(FlyPos, char, hum, hrp, false)
 
             local lookTarget = Vector3.new(mobPos.X, FlyPos.Y, mobPos.Z)
             if (lookTarget - FlyPos).Magnitude > 0.25 then
@@ -7632,7 +7768,7 @@ do
             end
 
         -- ======================================
-        -- WALK MODE (FULL SLIDER SPEED 16-500 + REAL WALK ANIM + ZERO BACKTRACK)
+        -- WALK MODE (FULL SLIDER SPEED + SLOW-NET ANTI-VOID & AUTO-LOAD)
         -- ======================================
         else
             if FlyActiveNow or FlyPos ~= nil then
@@ -7642,6 +7778,47 @@ do
             EnsureWalkSpeedLock(hum)
 
             if not mobPos then
+                if SlowNetGuardEnabled and IsInDungeon() then
+                    local now = os.clock()
+                    if NoMobStartTime == 0 then
+                        NoMobStartTime = now
+                        AdvancedDist = 0
+                        WalkSafeY = hrp.Position.Y
+                    end
+
+                    -- Agar slow net ki wajah se neeche ka floor load nahi hua toh invisible bridge lagao
+                    if not HasGroundBelow(char, hrp) then
+                        WalkVoidFloorActive = true
+                        ShowPlatformUnder(Vector3.new(hrp.Position.X, WalkSafeY, hrp.Position.Z), char, hum, hrp, true)
+                        if hrp.Position.Y < (WalkSafeY - 2) then
+                            hrp.AssemblyLinearVelocity = Vector3.zero
+                            hrp.CFrame = CFrame.new(hrp.Position.X, WalkSafeY, hrp.Position.Z) * hrp.CFrame.Rotation
+                        end
+                    elseif WalkVoidFloorActive then
+                        WalkVoidFloorActive = false
+                        HidePlatform()
+                        WalkSafeY = hrp.Position.Y
+                    end
+
+                    local travelDir = GetForwardTravelDir(hrp, hum)
+                    RequestWorldStreamAhead(hrp.Position, travelDir)
+
+                    -- 1.5s tak mob na dikhe toh khud aage badh kar next room load karwao
+                    if (now - NoMobStartTime) >= SLOWNET_WAIT_SEC and AdvancedDist < SLOWNET_MAX_ADVANCE then
+                        if (now - LastWalkAdvTime) >= 0.3 then
+                            LastWalkAdvTime = now
+                            local step = math.min(18, SLOWNET_MAX_ADVANCE - AdvancedDist)
+                            AdvancedDist = AdvancedDist + step
+                            local nextPt = hrp.Position + (travelDir * step)
+                            hum:MoveTo(Vector3.new(nextPt.X, WalkSafeY or hrp.Position.Y, nextPt.Z))
+                        end
+                    elseif WalkMovingNow or #CurrentWaypoints > 0 then
+                        ClearWalkPath()
+                        StopWalkingCleanly(hum, hrp)
+                    end
+                    return
+                end
+
                 if WalkMovingNow or #CurrentWaypoints > 0 then
                     ClearWalkPath()
                     StopWalkingCleanly(hum, hrp)
@@ -7680,7 +7857,7 @@ do
                 end
                 moveTargetPos = mobPos
             else
-                -- 2. Wall / corner / stairs: forward-only Pathfinding (NO waypoint speed brake!)
+                -- 2. Wall / corner / stairs: forward-only Pathfinding
                 local needPath = (PathTargetMob ~= targetMob)
                     or (not LastPathTargetPos)
                     or ((mobPos - LastPathTargetPos).Magnitude > 14)
@@ -7720,7 +7897,7 @@ do
                 end
             end
 
-            -- 3. Only prevent single-frame overshoot right at the mob (FULL speed everywhere else!)
+            -- 3. Prevent single-frame overshoot right at the mob
             local remToMob = math.max(0, flatDistToMob - WALK_STOP_DIST)
             local noOvershootCap = math.max(24, remToMob / 0.07)
             local effectiveSpeed = math.min(maxSpeed, noOvershootCap)
@@ -7768,6 +7945,8 @@ do
     end)
 
     LP.CharacterAdded:Connect(function()
+        ResetSlowNetState()
+        LastProgressDir = nil
         FlyPos = nil
         FlyActiveNow = false
         WalkMovingNow = false
@@ -7798,6 +7977,25 @@ do
         end
     })
 
+    TargetTab:CreateToggle({
+        Name = "Slow-Net Anti-Fall & Auto-Load",
+        CurrentValue = true,
+        Flag = "SidSlowNetGuard",
+        Callback = function(Value)
+            SlowNetGuardEnabled = (Value == true)
+            if not SlowNetGuardEnabled then
+                ResetSlowNetState()
+                if AutoMobsEnabled and AutoMobsMode == "Fly" and FlyActiveNow then
+                    local char = LP.Character
+                    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+                    if hrp and not select(2, GetNearestMob(hrp.Position)) then
+                        ReleaseFlyToGround()
+                    end
+                end
+            end
+        end
+    })
+
     TargetTab:CreateDropdown({
         Name = "Auto Mobs Mode",
         Options = {"Walk", "Fly"},
@@ -7813,6 +8011,7 @@ do
             end
 
             if picked ~= AutoMobsMode then
+                ResetSlowNetState()
                 if AutoMobsMode == "Fly" then
                     ReleaseFlyToGround()
                 else
@@ -7872,6 +8071,7 @@ do
         end
     })
 end
+
 
 
 --====================================================
