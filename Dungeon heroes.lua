@@ -13435,12 +13435,16 @@ do
 end
 
 -- ==========================================
--- ==========================================
--- NATIVE AUTO CLAIM ALL (NO CURSOR CLICK!)
--- Directly fires game's real ChestOpen Lua callbacks
+-- NATIVE AUTO CLAIM ALL + INSTANT CUTSCENE SKIP
+-- Directly fires ChestOpen's real ActionButtons & InputBegan (requestSkipAll)
 -- ==========================================
 local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local GuiService = game:GetService("GuiService")
 local LP = Players.LocalPlayer
+
+local VIM = nil
+pcall(function() VIM = game:GetService("VirtualInputManager") end)
 
 local AutoClaimEnabled = false
 local AutoClaimRunning = false
@@ -13474,7 +13478,6 @@ local function FireNativeSignal(btn)
         return false
     end
 
-    -- Check which signal actually has the game's handler (avoids double-firing)
     if type(getconnections) == "function" then
         local ok1, c1 = pcall(getconnections, btn.MouseButton1Click)
         if ok1 and type(c1) == "table" and #c1 > 0 then
@@ -13486,8 +13489,76 @@ local function FireNativeSignal(btn)
         end
     end
 
-    -- Fallback: ChestOpen ActionButtons uses MouseButton1Click (L849)
     return triggerSignal(btn.MouseButton1Click)
+end
+
+-- Fires ONLY ChestOpen's native UserInputService.InputBegan skip handler (requestSkipAll)
+local function FireChestOpenSkipInput()
+    if type(getconnections) ~= "function" then return false end
+    local ok, conns = pcall(getconnections, UserInputService.InputBegan)
+    if not (ok and type(conns) == "table") then return false end
+
+    local fakeInput = {
+        UserInputType = Enum.UserInputType.MouseButton1,
+        UserInputState = Enum.UserInputState.Begin,
+        KeyCode = Enum.KeyCode.Unknown,
+    }
+
+    local fired = false
+    for _, conn in ipairs(conns) do
+        if conn.Enabled ~= false and type(conn.Function) == "function" then
+            local isChestOpen = false
+
+            -- Check 1: debug.info source path
+            pcall(function()
+                if debug and type(debug.info) == "function" then
+                    local src = debug.info(conn.Function, "s")
+                    if type(src) == "string" and string.find(src, "ChestOpen", 1, true) then
+                        isChestOpen = true
+                    end
+                end
+            end)
+
+            -- Check 2: fallback getfenv().script
+            if not isChestOpen and type(getfenv) == "function" then
+                pcall(function()
+                    local env = getfenv(conn.Function)
+                    local scr = env and env.script
+                    if scr and scr.Name == "ChestOpen" then
+                        isChestOpen = true
+                    end
+                end)
+            end
+
+            if isChestOpen then
+                local callOk = pcall(conn.Function, fakeInput, false)
+                if callOk then
+                    fired = true
+                end
+            end
+        end
+    end
+
+    return fired
+end
+
+-- Backup tap ONLY on ClickToSkip label if executor hides script name in getconnections
+local function TapGuiObjectSafe(obj)
+    if not (VIM and obj and obj:IsA("GuiObject") and obj.Parent) then return end
+    pcall(function()
+        local pos = obj.AbsolutePosition
+        local sz = obj.AbsoluteSize
+        local x = pos.X + (sz.X * 0.5)
+        local y = pos.Y + (sz.Y * 0.5)
+        local sg = obj:FindFirstAncestorOfClass("ScreenGui")
+        if sg and not sg.IgnoreGuiInset then
+            local inset = GuiService:GetGuiInset()
+            y = y + inset.Y
+        end
+        VIM:SendMouseButtonEvent(x, y, 0, true, game, 1)
+        task.wait(0.04)
+        VIM:SendMouseButtonEvent(x, y, 0, false, game, 1)
+    end)
 end
 
 local function GetButtonText(btn)
@@ -13505,6 +13576,7 @@ local function GetButtonText(btn)
 end
 
 local function IsActuallyVisible(obj)
+    if not obj then return false end
     local cur = obj
     while cur and not cur:IsA("ScreenGui") do
         if cur:IsA("GuiObject") and not cur.Visible then
@@ -13520,7 +13592,6 @@ local function FindVisibleSkipButton(chestGui)
         if d:IsA("GuiButton") and IsActuallyVisible(d) then
             local nLow = string.lower(d.Name)
             local tLow = GetButtonText(d)
-            -- Strictly match Skip only, never Reroll/Buy/RollAgain
             if (string.find(nLow, "skip", 1, true) or string.find(tLow, "skip", 1, true))
                 and not string.find(nLow, "reroll", 1, true)
                 and not string.find(nLow, "roll", 1, true) then
@@ -13536,6 +13607,8 @@ local function StartNativeAutoClaim()
     AutoClaimRunning = true
 
     task.spawn(function()
+        local skipVisibleSince = 0
+
         while AutoClaimEnabled do
             local pg = LP:FindFirstChild("PlayerGui")
             local chestGui = pg and pg:FindFirstChild("ChestOpen")
@@ -13545,8 +13618,9 @@ local function StartNativeAutoClaim()
                 local actionBtns = overlay and overlay:FindFirstChild("ActionButtons")
                 local mainBtn = actionBtns and actionBtns:FindFirstChild("Button")
 
-                -- 1. If Next / Claim / Claim All button is visible, fire its real Lua callback
+                -- 1. Next / Claim / Claim All button visible -> fire native callback
                 if mainBtn and IsActuallyVisible(mainBtn) then
+                    skipVisibleSince = 0
                     local txt = GetButtonText(mainBtn)
                     if txt == "" or string.find(txt, "next", 1, true) or string.find(txt, "claim", 1, true) then
                         FireNativeSignal(mainBtn)
@@ -13555,20 +13629,55 @@ local function StartNativeAutoClaim()
                         task.wait(0.12)
                     end
                 else
-                    -- 2. Otherwise if Skip / Skip All is visible during animation, fire it natively
-                    local skipBtn = FindVisibleSkipButton(chestGui)
-                    if skipBtn then
-                        FireNativeSignal(skipBtn)
-                        task.wait(0.14)
+                    -- 2. Cutscene / Opening Animation active -> trigger ChestOpen's real Skip All
+                    local rerollVisible = overlay and (
+                        IsActuallyVisible(overlay:FindFirstChild("RerollButtons"))
+                        or IsActuallyVisible(overlay:FindFirstChild("PetButtons"))
+                        or IsActuallyVisible(overlay:FindFirstChild("UpsellFrame"))
+                    )
+
+                    if not rerollVisible then
+                        local skipBtn = FindVisibleSkipButton(chestGui)
+                        if skipBtn then
+                            skipVisibleSince = 0
+                            FireNativeSignal(skipBtn)
+                            task.wait(0.14)
+                        else
+                            local clickToSkip = overlay and overlay:FindFirstChild("ClickToSkip")
+                            local skipTextShown = IsActuallyVisible(clickToSkip)
+
+                            if skipTextShown then
+                                local now = os.clock()
+                                if skipVisibleSince == 0 then
+                                    skipVisibleSince = now
+                                end
+
+                                -- Primary: fire ChestOpen's native InputBegan (requestSkipAll)
+                                local firedNative = FireChestOpenSkipInput()
+
+                                -- Backup: agar 0.55s baad bhi ClickToSkip na hate toh usi par safe tap
+                                if (not firedNative) or (now - skipVisibleSince) >= 0.55 then
+                                    TapGuiObjectSafe(clickToSkip)
+                                end
+
+                                -- ChestOpen L214 me 0.2s ka debounce hai, isliye 0.22s perfect hai
+                                task.wait(0.22)
+                            else
+                                skipVisibleSince = 0
+                                task.wait(0.10)
+                            end
+                        end
                     else
-                        task.wait(0.10)
+                        skipVisibleSince = 0
+                        task.wait(0.15)
                     end
                 end
             else
-                -- Zero CPU usage while ChestOpen is closed
+                skipVisibleSince = 0
                 task.wait(0.35)
             end
         end
+
         AutoClaimRunning = false
     end)
 end
@@ -13585,6 +13694,7 @@ AutoGrindTab:CreateToggle({
         end
     end,
 })
+
 
 -- ==========================================
 -- DUNGEON HEROES | AUTO PLAY AGAIN
