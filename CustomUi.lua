@@ -117,6 +117,14 @@ local Internal = {
     SetLayoutEditModeFn = nil,
     ResetTabOrdersFn = nil,
     RegisterReorderCardFn = nil,
+    MasterPauseData = {
+        Global = { Active = false, Snapshot = {} },
+        Tabs = {}
+    },
+    TabPauseRefreshers = {},
+    GlobalPauseRefresher = nil,
+    BatchUpdatingPause = false,
+    ApplyMasterPauseEnforcementFn = nil,
 }
 
 local function TrackConn(Conn)
@@ -212,6 +220,8 @@ local LooksState = {
     FlowingBorder = false,
     UIFont = "Gotham",
     EditLayoutMode = false,
+    StartMinimized = false,
+
 }
 
 local Registry = {
@@ -562,6 +572,52 @@ local function DeserializeValue(Val)
     return Val
 end
 
+local function GetMasterPausePath()
+    local Folder = EnsureConfigFolder()
+    local ScopeId = (game.GameId and game.GameId ~= 0) and tostring(game.GameId) or tostring(game.PlaceId)
+    return Folder .. "/.sid_master_pause_" .. ScopeId .. ".json"
+end
+
+local function SaveMasterPauseToDisk()
+    if not writefile then return end
+    pcall(function()
+        writefile(GetMasterPausePath(), HttpService:JSONEncode(Internal.MasterPauseData))
+    end)
+end
+
+local function LoadMasterPauseFromDisk()
+    Internal.MasterPauseData = {
+        Global = { Active = false, Snapshot = {} },
+        Tabs = {}
+    }
+    if not readfile or not isfile then return end
+    pcall(function()
+        local Path = GetMasterPausePath()
+        if not isfile(Path) then return end
+        local Decoded = HttpService:JSONDecode(readfile(Path))
+        if type(Decoded) ~= "table" then return end
+
+        if type(Decoded.Global) == "table" then
+            Internal.MasterPauseData.Global.Active = (Decoded.Global.Active == true)
+            if type(Decoded.Global.Snapshot) == "table" then
+                Internal.MasterPauseData.Global.Snapshot = Decoded.Global.Snapshot
+            end
+        end
+
+        if type(Decoded.Tabs) == "table" then
+            for TabName, Info in pairs(Decoded.Tabs) do
+                if type(Info) == "table" then
+                    Internal.MasterPauseData.Tabs[tostring(TabName)] = {
+                        Active = (Info.Active == true),
+                        Snapshot = (type(Info.Snapshot) == "table") and Info.Snapshot or {}
+                    }
+                end
+            end
+        end
+    end)
+end
+
+
 function Library:SaveConfiguration(CustomProfileName, Immediate)
     if not Internal.ConfigSettings.Enabled or Internal.IsLoadingConfig then return end
     if not writefile then return end
@@ -647,6 +703,10 @@ function Library:LoadConfiguration(CustomProfileName)
         end
     end)
 
+    if Internal.ApplyMasterPauseEnforcementFn then
+        pcall(Internal.ApplyMasterPauseEnforcementFn)
+    end
+
     Internal.IsLoadingConfig = false
     return LoadedAny
 end
@@ -672,6 +732,14 @@ function Library:ResetAllSettings()
         end
     end
     Internal.IsLoadingConfig = false
+    Internal.MasterPauseData = {
+        Global = { Active = false, Snapshot = {} },
+        Tabs = {}
+    }
+    SaveMasterPauseToDisk()
+    for _, fn in pairs(Internal.TabPauseRefreshers) do pcall(fn) end
+    if Internal.GlobalPauseRefresher then pcall(Internal.GlobalPauseRefresher) end
+
     Library:SaveConfiguration(nil, true)
 end
 
@@ -2472,6 +2540,16 @@ local function PopulateLooksTab(LooksTab, LooksPage, Controls)
     })
 
     LooksTab:CreateToggle({
+        Name = "Start Minimized on Execute",
+        CurrentValue = false,
+        Flag = "SidUI_LooksStartMinimized",
+        Callback = function(Val)
+            LooksState.StartMinimized = (Val == true)
+        end
+    })
+
+
+    LooksTab:CreateToggle({
         Name = "Show Live FPS & Ping Telemetry",
         CurrentValue = true,
         Flag = "SidUI_LooksShowTelemetry",
@@ -2933,10 +3011,20 @@ function Library:CreateWindow(Config)
                     if type(SavedAnim) == "boolean" then
                         LooksState.AnimationsEnabled = SavedAnim
                     end
+
+                    local SavedStartMin = Decoded["SidUI_LooksStartMinimized"]
+                    if type(SavedStartMin) == "table" then SavedStartMin = SavedStartMin.CurrentValue end
+                    if type(SavedStartMin) == "boolean" then
+                        LooksState.StartMinimized = SavedStartMin
+                    end
                 end
             end
         end)
     end
+
+
+    LoadMasterPauseFromDisk()
+
 
     local ScreenGui = Make("ScreenGui", {
         Name = "SidUltimateUI",
@@ -2959,7 +3047,8 @@ function Library:CreateWindow(Config)
         BorderSizePixel = 0,
         ClipsDescendants = true,
         Active = true,
-        Visible = true
+        Visible = not LooksState.StartMinimized
+
     }, ScreenGui)
 
     table.insert(Registry.MainFrames, MainFrame)
@@ -3052,7 +3141,8 @@ function Library:CreateWindow(Config)
         TextColor3 = Color3.fromRGB(245, 248, 255),
         Text = "Show UI",
         AutoButtonColor = false,
-        Visible = false,
+        Visible = LooksState.StartMinimized,
+
         ZIndex = 60
     }, ScreenGui)
     AddCorner(ShowUIBtn, 14)
@@ -3073,7 +3163,8 @@ function Library:CreateWindow(Config)
     
     local DefaultWinSize = UDim2.new(0, 565, 0, 315)
     local LastSavedPos = CenterPos
-    local IsWindowVisible = true
+    local IsWindowVisible = not LooksState.StartMinimized
+
     local AnimToken = 0
 
         local function AnimateShowUI(Silent)
@@ -3629,6 +3720,202 @@ function Library:CreateWindow(Config)
         end
     end)
 
+    local function CountSnapshotKeys(Snap)
+        local n = 0
+        if type(Snap) == "table" then
+            for _, v in pairs(Snap) do
+                if v == true then n = n + 1 end
+            end
+        end
+        return n
+    end
+
+    local function GetTabPauseEntry(TabName)
+        local Entry = Internal.MasterPauseData.Tabs[TabName]
+        if type(Entry) ~= "table" then
+            Entry = { Active = false, Snapshot = {} }
+            Internal.MasterPauseData.Tabs[TabName] = Entry
+        end
+        if type(Entry.Snapshot) ~= "table" then
+            Entry.Snapshot = {}
+        end
+        return Entry
+    end
+
+    local function SetTabMasterPause(TabRecord, ShouldPause, Silent)
+        ShouldPause = (ShouldPause == true)
+        local Entry = GetTabPauseEntry(TabRecord.Name)
+        local Toggles = TabRecord.UserToggles or {}
+
+        Internal.BatchUpdatingPause = true
+        local Affected = 0
+
+        if ShouldPause then
+            local Snap = {}
+            for _, t in ipairs(Toggles) do
+                if t.GetState() == true then
+                    Snap[t.Key] = true
+                    Affected = Affected + 1
+                end
+            end
+            Entry.Active = true
+            Entry.Snapshot = Snap
+
+            for _, t in ipairs(Toggles) do
+                if t.GetState() == true then
+                    pcall(t.Set, false)
+                end
+            end
+        else
+            local Snap = Entry.Snapshot or {}
+            Entry.Active = false
+            Entry.Snapshot = {}
+
+            for _, t in ipairs(Toggles) do
+                if Snap[t.Key] == true then
+                    Affected = Affected + 1
+                    if t.GetState() ~= true then
+                        pcall(t.Set, true)
+                    end
+                end
+            end
+        end
+
+        Internal.BatchUpdatingPause = false
+        if Internal.RefreshActiveHudFn then Internal.RefreshActiveHudFn() end
+        SaveMasterPauseToDisk()
+        Library:SaveConfiguration(nil, true)
+
+        if Internal.TabPauseRefreshers[TabRecord.Name] then
+            pcall(Internal.TabPauseRefreshers[TabRecord.Name])
+        end
+
+        if not Silent and not Internal.IsLoadingConfig then
+            Library:Notify({
+                Title = ShouldPause and ("Paused: " .. TabRecord.Name) or ("Restored: " .. TabRecord.Name),
+                Content = ShouldPause
+                    and (Affected > 0 and (tostring(Affected) .. " toggles OFF & saved.") or "Tab paused (0 active).")
+                    or (Affected > 0 and (tostring(Affected) .. " toggles restored ON!") or "Tab resumed."),
+                Color = ShouldPause and Color3.fromRGB(255, 165, 50) or Theme.Success,
+                Duration = 2.4
+            })
+        end
+    end
+
+    local function SetGlobalMasterPause(ShouldPause, Silent)
+        ShouldPause = (ShouldPause == true)
+        local GlobalEntry = Internal.MasterPauseData.Global
+        if type(GlobalEntry) ~= "table" then
+            GlobalEntry = { Active = false, Snapshot = {} }
+            Internal.MasterPauseData.Global = GlobalEntry
+        end
+
+        Internal.BatchUpdatingPause = true
+        local Affected = 0
+
+        if ShouldPause then
+            local Snap = {}
+            for _, TabRec in ipairs(Tabs) do
+                if not TabRec.IsSystemTab and TabRec.UserToggles then
+                    for _, t in ipairs(TabRec.UserToggles) do
+                        if t.GetState() == true then
+                            Snap[t.Key] = true
+                            Affected = Affected + 1
+                        end
+                    end
+                end
+            end
+
+            GlobalEntry.Active = true
+            GlobalEntry.Snapshot = Snap
+
+            for _, TabRec in ipairs(Tabs) do
+                if not TabRec.IsSystemTab and TabRec.UserToggles then
+                    for _, t in ipairs(TabRec.UserToggles) do
+                        if t.GetState() == true then
+                            pcall(t.Set, false)
+                        end
+                    end
+                end
+            end
+        else
+            local Snap = GlobalEntry.Snapshot or {}
+            GlobalEntry.Active = false
+            GlobalEntry.Snapshot = {}
+
+            for _, TabRec in ipairs(Tabs) do
+                if not TabRec.IsSystemTab and TabRec.UserToggles then
+                    local TabPause = Internal.MasterPauseData.Tabs[TabRec.Name]
+                    local IsTabIndivPaused = (TabPause and TabPause.Active == true)
+
+                    for _, t in ipairs(TabRec.UserToggles) do
+                        if Snap[t.Key] == true then
+                            if IsTabIndivPaused then
+                                TabPause.Snapshot = TabPause.Snapshot or {}
+                                TabPause.Snapshot[t.Key] = true
+                            else
+                                Affected = Affected + 1
+                                if t.GetState() ~= true then
+                                    pcall(t.Set, true)
+                                end
+                            end
+                        end
+                    end
+                    if IsTabIndivPaused and Internal.TabPauseRefreshers[TabRec.Name] then
+                        pcall(Internal.TabPauseRefreshers[TabRec.Name])
+                    end
+                end
+            end
+        end
+
+        Internal.BatchUpdatingPause = false
+        if Internal.RefreshActiveHudFn then Internal.RefreshActiveHudFn() end
+        SaveMasterPauseToDisk()
+        Library:SaveConfiguration(nil, true)
+
+        if Internal.GlobalPauseRefresher then
+            pcall(Internal.GlobalPauseRefresher)
+        end
+
+        if not Silent and not Internal.IsLoadingConfig then
+            Library:Notify({
+                Title = ShouldPause and "Global Pause: ON" or "Global Pause: OFF",
+                Content = ShouldPause
+                    and (Affected > 0 and (tostring(Affected) .. " toggles OFF across all tabs & saved.") or "All tabs paused.")
+                    or (Affected > 0 and (tostring(Affected) .. " toggles restored across all tabs!") or "All tabs resumed."),
+                Color = ShouldPause and Color3.fromRGB(255, 95, 85) or Theme.Success,
+                Duration = 2.6
+            })
+        end
+    end
+
+    Internal.ApplyMasterPauseEnforcementFn = function()
+        local GlobalActive = Internal.MasterPauseData.Global and Internal.MasterPauseData.Global.Active == true
+        Internal.BatchUpdatingPause = true
+
+        for _, TabRec in ipairs(Tabs) do
+            if not TabRec.IsSystemTab and TabRec.UserToggles then
+                local TabEntry = Internal.MasterPauseData.Tabs[TabRec.Name]
+                local TabPaused = GlobalActive or (TabEntry and TabEntry.Active == true)
+                if TabPaused then
+                    for _, t in ipairs(TabRec.UserToggles) do
+                        if t.GetState() == true then
+                            pcall(t.Set, false)
+                        end
+                    end
+                end
+                if Internal.TabPauseRefreshers[TabRec.Name] then
+                    pcall(Internal.TabPauseRefreshers[TabRec.Name])
+                end
+            end
+        end
+
+        Internal.BatchUpdatingPause = false
+        if Internal.GlobalPauseRefresher then pcall(Internal.GlobalPauseRefresher) end
+        if Internal.RefreshActiveHudFn then Internal.RefreshActiveHudFn() end
+    end
+
+
     local function CreateTabInternal(TabName, FixedLayoutOrder, IsSystemTab)
         TabName = tostring(TabName or "Tab")
         local Order = FixedLayoutOrder
@@ -3662,11 +3949,21 @@ function Library:CreateWindow(Config)
         local PageLayout = Make("UIListLayout", {SortOrder = Enum.SortOrder.LayoutOrder, Padding = UDim.new(0, 7)}, TabPage)
         BindScaledCanvas(TabPage, PageLayout, 36)
 
-        local TabRecord = {Name = TabName, Button = TabBtn, Label = TabLabel, Indicator = Indicator, Page = TabPage, IsSystemTab = IsSystemTab == true}
+        local TabRecord = {
+            Name = TabName,
+            Button = TabBtn,
+            Label = TabLabel,
+            Indicator = Indicator,
+            Page = TabPage,
+            IsSystemTab = IsSystemTab == true,
+            UserToggles = {},
+            ToggleNameCounters = {}
+        }
         table.insert(Tabs, TabRecord)
+
         if not IsSystemTab then
             TabPage.ChildAdded:Connect(function(Child)
-                if Child:IsA("GuiObject") and Child.Name ~= "__SidDropSlot" then
+                if Child:IsA("GuiObject") and Child.Name ~= "__SidDropSlot" and Child.Name ~= "__SidTabMasterPauseCard" then
                     task.defer(function()
                         if Child and Child.Parent == TabPage and Internal.RegisterReorderCardFn then
                             Internal.RegisterReorderCardFn(TabRecord, Child)
@@ -3674,7 +3971,77 @@ function Library:CreateWindow(Config)
                     end)
                 end
             end)
+
+            -- Auto Per-Tab Master Pause Toggle (Always Locked at Top)
+            local MasterCard = Make("TextButton", {
+                Name = "__SidTabMasterPauseCard",
+                Size = UDim2.new(1, 0, 0, 42),
+                LayoutOrder = -999,
+                BackgroundColor3 = Theme.CardBg,
+                BackgroundTransparency = GetSurfaceSpec(LooksState.SurfaceMode).Card,
+                Text = "", AutoButtonColor = false, ZIndex = 7
+            }, TabPage)
+            AddCorner(MasterCard, 9)
+            local MasterStroke = AddStroke(MasterCard, Theme.Stroke, 1.2, 0.35)
+            table.insert(Registry.Cards, MasterCard)
+
+            Make("TextLabel", {
+                Size = UDim2.new(1, -68, 0, 17), Position = UDim2.new(0, 12, 0, 5), BackgroundTransparency = 1,
+                Font = Enum.Font.GothamBold, TextSize = 11, TextColor3 = Theme.TextPrimary,
+                TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+                Text = "Pause All (" .. TabName .. ")", ZIndex = 8
+            }, MasterCard)
+
+            local MasterSub = Make("TextLabel", {
+                Size = UDim2.new(1, -68, 0, 14), Position = UDim2.new(0, 12, 0, 22), BackgroundTransparency = 1,
+                Font = Enum.Font.GothamMedium, TextSize = 9, TextColor3 = Theme.TextMuted,
+                TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+                Text = "ON: Pause Tab  •  OFF: Restore Saved", ZIndex = 8
+            }, MasterCard)
+
+            local MasterSwitch = Make("Frame", {
+                Size = UDim2.new(0, 40, 0, 20), Position = UDim2.new(1, -50, 0.5, -10),
+                BackgroundColor3 = Theme.ToggleOff, BorderSizePixel = 0, ZIndex = 8
+            }, MasterCard)
+            AddCorner(MasterSwitch, 10)
+
+            local MasterKnob = Make("Frame", {
+                Size = UDim2.new(0, 14, 0, 14), Position = UDim2.new(0, 3, 0.5, -7),
+                BackgroundColor3 = Color3.fromRGB(255, 255, 255), BorderSizePixel = 0, ZIndex = 9
+            }, MasterSwitch)
+            AddCorner(MasterKnob, 7)
+
+            local PauseAmber = Color3.fromRGB(255, 165, 50)
+            local function RefreshMasterVisual(Instant)
+                local Entry = Internal.MasterPauseData.Tabs[TabName]
+                local IsOn = (Entry and Entry.Active == true) or false
+                local SavedCnt = Entry and CountSnapshotKeys(Entry.Snapshot) or 0
+                local Dur = (Instant or Internal.IsLoadingConfig) and 0 or 0.14
+
+                Tween(MasterSwitch, Dur, {BackgroundColor3 = IsOn and PauseAmber or Theme.ToggleOff})
+                Tween(MasterKnob, Dur, {Position = IsOn and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)})
+                Tween(MasterStroke, Dur, {Color = IsOn and PauseAmber or Theme.Stroke})
+
+                if IsOn then
+                    MasterSub.TextColor3 = PauseAmber
+                    MasterSub.Text = "PAUSED • " .. tostring(SavedCnt) .. " Saved (OFF to Restore)"
+                else
+                    MasterSub.TextColor3 = Theme.TextMuted
+                    MasterSub.Text = "ON: Pause Tab  •  OFF: Restore Saved"
+                end
+            end
+
+            Internal.TabPauseRefreshers[TabName] = RefreshMasterVisual
+            RefreshMasterVisual(true)
+
+            MasterCard.MouseButton1Click:Connect(function()
+                local Entry = Internal.MasterPauseData.Tabs[TabName]
+                local CurrentlyOn = (Entry and Entry.Active == true) or false
+                PlayUISound("Toggle", CurrentlyOn and 0.95 or 1.2)
+                SetTabMasterPause(TabRecord, not CurrentlyOn, false)
+            end)
         end
+
 
         TabBtn.MouseButton1Click:Connect(function() GlobalSearchBox.Text = ""; SelectTab(TabRecord) end)
         if not IsSystemTab and UserTabCount == 1 then SelectTab(TabRecord, true) end
@@ -3959,16 +4326,26 @@ function Library:CreateWindow(Config)
 
             function ToggleObj:Set(NewVal)
                 NewVal = (NewVal == true)
+                if Internal.IsLoadingConfig and NewVal == true and not IsSystemTab then
+                    local GlobalPaused = Internal.MasterPauseData.Global and Internal.MasterPauseData.Global.Active == true
+                    local TabEntry = Internal.MasterPauseData.Tabs[TabRecord.Name]
+                    if GlobalPaused or (TabEntry and TabEntry.Active == true) then
+                        NewVal = false
+                    end
+                end
                 State = NewVal; ToggleObj.CurrentValue = State
                 UpdateVisual(State, Internal.IsLoadingConfig)
                 if not IsSystemTab then
                     Internal.ActiveToggleStates[NameStr] = State
-                    if Internal.RefreshActiveHudFn then Internal.RefreshActiveHudFn() end
+                    if not Internal.BatchUpdatingPause and Internal.RefreshActiveHudFn then Internal.RefreshActiveHudFn() end
                     if Internal.SyncToggleExternalsFn then Internal.SyncToggleExternalsFn(NameStr, State) end
                 end
                 if type(Opts.Callback) == "function" then task.spawn(Opts.Callback, State) end
-                Library:SaveConfiguration()
+                if not Internal.BatchUpdatingPause then
+                    Library:SaveConfiguration()
+                end
             end
+
 
             Card.MouseButton1Click:Connect(function()
                 PlayUISound("Toggle", State and 0.95 or 1.2)
@@ -3980,6 +4357,33 @@ function Library:CreateWindow(Config)
                 Internal.DefaultValues[FlagName] = State
             end
             if not IsSystemTab then
+
+            if not IsSystemTab then
+                local ToggleKey
+                if FlagName and #tostring(FlagName) > 0 then
+                    ToggleKey = "F:" .. tostring(FlagName)
+                else
+                    local Cnt = (TabRecord.ToggleNameCounters[NameStr] or 0) + 1
+                    TabRecord.ToggleNameCounters[NameStr] = Cnt
+                    ToggleKey = "N:" .. TabName .. "|" .. NameStr .. "#" .. tostring(Cnt)
+                end
+
+                table.insert(TabRecord.UserToggles, {
+                    Key = ToggleKey,
+                    Name = NameStr,
+                    GetState = function() return State end,
+                    Set = function(v) ToggleObj:Set(v) end
+                })
+
+                local GlobalPaused = Internal.MasterPauseData.Global and Internal.MasterPauseData.Global.Active == true
+                local TabEntry = Internal.MasterPauseData.Tabs[TabName]
+                if (GlobalPaused or (TabEntry and TabEntry.Active == true)) and State == true then
+                    State = false
+                    ToggleObj.CurrentValue = false
+                    UpdateVisual(false, true)
+                end
+            end
+
                 Internal.ActiveToggleStates[NameStr] = State
                 Internal.PinnableRegistry[NameStr] = {
                     Kind = "Toggle",
@@ -5151,6 +5555,76 @@ local ContentH = math.ceil(DropLayout.AbsoluteContentSize.Y / CurScale) + 8
     -- ==========================================
     local _, PinnedPage = CreateTabInternal("⭐ Pinned", 0, true)
 
+    -- Global Master Pause Toggle (Locked at Top of ⭐ Pinned Tab)
+    local GlobalMasterCard = Make("TextButton", {
+        Name = "__SidGlobalMasterPauseCard",
+        Size = UDim2.new(1, 0, 0, 44),
+        LayoutOrder = -999,
+        BackgroundColor3 = Theme.CardBg,
+        BackgroundTransparency = GetSurfaceSpec(LooksState.SurfaceMode).Card,
+        Text = "", AutoButtonColor = false, ZIndex = 7
+    }, PinnedPage)
+    AddCorner(GlobalMasterCard, 9)
+    local GlobalMasterStroke = AddStroke(GlobalMasterCard, Theme.AccentSecondary, 1.3, 0.30)
+    table.insert(Registry.Cards, GlobalMasterCard)
+
+    Make("TextLabel", {
+        Size = UDim2.new(1, -68, 0, 18), Position = UDim2.new(0, 12, 0, 5), BackgroundTransparency = 1,
+        Font = Enum.Font.GothamBlack, TextSize = 11, TextColor3 = Theme.TextPrimary,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+        Text = "Global Pause All Tabs", ZIndex = 8
+    }, GlobalMasterCard)
+
+    local GlobalMasterSub = Make("TextLabel", {
+        Size = UDim2.new(1, -68, 0, 14), Position = UDim2.new(0, 12, 0, 24), BackgroundTransparency = 1,
+        Font = Enum.Font.GothamMedium, TextSize = 9, TextColor3 = Theme.TextMuted,
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+        Text = "ON: Stop All Tabs  •  OFF: Restore All", ZIndex = 8
+    }, GlobalMasterCard)
+
+    local GlobalMasterSwitch = Make("Frame", {
+        Size = UDim2.new(0, 40, 0, 20), Position = UDim2.new(1, -50, 0.5, -10),
+        BackgroundColor3 = Theme.ToggleOff, BorderSizePixel = 0, ZIndex = 8
+    }, GlobalMasterCard)
+    AddCorner(GlobalMasterSwitch, 10)
+
+    local GlobalMasterKnob = Make("Frame", {
+        Size = UDim2.new(0, 14, 0, 14), Position = UDim2.new(0, 3, 0.5, -7),
+        BackgroundColor3 = Color3.fromRGB(255, 255, 255), BorderSizePixel = 0, ZIndex = 9
+    }, GlobalMasterSwitch)
+    AddCorner(GlobalMasterKnob, 7)
+
+    local function RefreshGlobalMasterVisual(Instant)
+        local GEntry = Internal.MasterPauseData.Global
+        local IsOn = (GEntry and GEntry.Active == true) or false
+        local SavedCnt = GEntry and CountSnapshotKeys(GEntry.Snapshot) or 0
+        local Dur = (Instant or Internal.IsLoadingConfig) and 0 or 0.14
+        local ActiveCol = Color3.fromRGB(255, 95, 85)
+
+        Tween(GlobalMasterSwitch, Dur, {BackgroundColor3 = IsOn and ActiveCol or Theme.ToggleOff})
+        Tween(GlobalMasterKnob, Dur, {Position = IsOn and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)})
+        Tween(GlobalMasterStroke, Dur, {Color = IsOn and ActiveCol or Theme.AccentSecondary})
+
+        if IsOn then
+            GlobalMasterSub.TextColor3 = ActiveCol
+            GlobalMasterSub.Text = "ALL TABS PAUSED • " .. tostring(SavedCnt) .. " Saved (OFF to Restore)"
+        else
+            GlobalMasterSub.TextColor3 = Theme.TextMuted
+            GlobalMasterSub.Text = "ON: Stop All Tabs  •  OFF: Restore All"
+        end
+    end
+
+    Internal.GlobalPauseRefresher = RefreshGlobalMasterVisual
+    RefreshGlobalMasterVisual(true)
+
+    GlobalMasterCard.MouseButton1Click:Connect(function()
+        local GEntry = Internal.MasterPauseData.Global
+        local CurrentlyOn = (GEntry and GEntry.Active == true) or false
+        PlayUISound("Toggle", CurrentlyOn and 0.95 or 1.2)
+        SetGlobalMasterPause(not CurrentlyOn, false)
+    end)
+
+
     local FloatingHolder = Make("Frame", {
         Name = "FloatingQuickButtonsHolder",
         Size = UDim2.new(1, 0, 1, 0),
@@ -5333,8 +5807,12 @@ local ContentH = math.ceil(DropLayout.AbsoluteContentSize.Y / CurScale) + 8
         PinnedPage.ScrollingEnabled = true
 
         for _, Child in ipairs(PinnedPage:GetChildren()) do
-            if Child:IsA("GuiObject") then Child:Destroy() end
+            if Child:IsA("GuiObject") and Child.Name ~= "__SidGlobalMasterPauseCard" then
+                Child:Destroy()
+            end
         end
+
+
         table.clear(PinnedMirrorUpdaters)
         table.clear(PinnedCardList)
 
@@ -6057,7 +6535,14 @@ local ContentH = math.ceil(DropLayout.AbsoluteContentSize.Y / CurScale) + 8
     RebuildBackgroundAnim()
 
     -- Instant reveal (no splash wait!)
-    AnimateShowUI(true)
+     if LooksState.StartMinimized then
+     MainFrame.Visible = false
+     ShowUIBtn.Visible = true
+     IsWindowVisible = false
+ else
+     AnimateShowUI(true)
+ end
+
 
     -- Fast config autoload fallback & auto Last-Updated stamp
     task.delay(0.25, function()
