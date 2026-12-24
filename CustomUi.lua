@@ -680,7 +680,12 @@ function Library:LoadConfiguration(CustomProfileName)
         if type(Decoded) ~= "table" then return end
 
         LoadedAny = true
-        for FlagName, SavedEntry in pairs(Decoded) do
+        local DeferredFlags = {
+            SidUI_PinnedItems = true,
+            SidUI_FloatingButtons = true,
+        }
+
+        local function ApplySavedFlag(FlagName, SavedEntry)
             local Obj = Library.Flags[FlagName]
             if Obj and Obj.Set then
                 local ActualVal = SavedEntry
@@ -701,6 +706,18 @@ function Library:LoadConfiguration(CustomProfileName)
                 end)
             end
         end
+
+        for FlagName, SavedEntry in pairs(Decoded) do
+            if not DeferredFlags[FlagName] then
+                ApplySavedFlag(FlagName, SavedEntry)
+            end
+        end
+        for FlagName in pairs(DeferredFlags) do
+            if Decoded[FlagName] ~= nil then
+                ApplySavedFlag(FlagName, Decoded[FlagName])
+            end
+        end
+
     end)
 
     if Internal.ApplyMasterPauseEnforcementFn then
@@ -3172,6 +3189,8 @@ function Library:CreateWindow(Config)
         IsWindowVisible = true
         ShowUIBtn.Visible = false
         MainFrame.Visible = true
+        for _, fn in ipairs(Registry.ToggleRefreshers) do pcall(fn) end
+
         MainFrame.Rotation = 0
         MainFrame.Size = DefaultWinSize
         if not Silent then PlayUISound("Open", 1.05) end
@@ -3643,6 +3662,8 @@ function Library:CreateWindow(Config)
             })
         end
         ActiveTab = TabRecord
+        for _, fn in ipairs(Registry.ToggleRefreshers) do pcall(fn) end
+
     end
 
     GlobalSearchBox:GetPropertyChangedSignal("Text"):Connect(function()
@@ -4313,16 +4334,24 @@ function Library:CreateWindow(Config)
             end
 
             local ToggleObj = {CurrentValue = State}
+            local ActiveBgTween, ActiveKnobTween, ActiveStrokeTween = nil, nil, nil
             local function UpdateVisual(Val, Instant)
-                local Dur = Instant and 0 or 0.14
-                Tween(SwitchBg, Dur, {BackgroundColor3 = Val and Theme.Accent or Theme.ToggleOff})
-                Tween(Knob, Dur, {Position = Val and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)})
-                Tween(Stroke, Dur, {Color = Val and Theme.Accent or Theme.Stroke})
+                if ActiveBgTween then pcall(function() ActiveBgTween:Cancel() end); ActiveBgTween = nil end
+                if ActiveKnobTween then pcall(function() ActiveKnobTween:Cancel() end); ActiveKnobTween = nil end
+                if ActiveStrokeTween then pcall(function() ActiveStrokeTween:Cancel() end); ActiveStrokeTween = nil end
+
+                local IsHidden = (not MainFrame.Visible) or (not TabPage.Visible)
+                local Dur = (Instant or IsHidden) and 0 or 0.14
+
+                ActiveBgTween = Tween(SwitchBg, Dur, {BackgroundColor3 = Val and Theme.Accent or Theme.ToggleOff})
+                ActiveKnobTween = Tween(Knob, Dur, {Position = Val and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)})
+                ActiveStrokeTween = Tween(Stroke, Dur, {Color = Val and Theme.Accent or Theme.Stroke})
             end
 
             table.insert(Registry.ToggleRefreshers, function()
-                if State then SwitchBg.BackgroundColor3 = Theme.Accent; Stroke.Color = Theme.Accent end
+                UpdateVisual(State, true)
             end)
+
 
             function ToggleObj:Set(NewVal)
                 NewVal = (NewVal == true)
@@ -5868,13 +5897,20 @@ local ContentH = math.ceil(DropLayout.AbsoluteContentSize.Y / CurScale) + 8
                     }, SwitchBg)
                     AddCorner(Knob, 7)
 
+                                        local ActivePBg, ActivePKnob, ActivePStroke = nil, nil, nil
                     PinnedMirrorUpdaters[KeyName] = function(NewVal)
-                        Tween(SwitchBg, 0.14, {BackgroundColor3 = NewVal and Theme.Accent or Theme.ToggleOff})
-                        Tween(Knob, 0.14, {Position = NewVal and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)})
+                        if ActivePBg then pcall(function() ActivePBg:Cancel() end); ActivePBg = nil end
+                        if ActivePKnob then pcall(function() ActivePKnob:Cancel() end); ActivePKnob = nil end
+                        if ActivePStroke then pcall(function() ActivePStroke:Cancel() end); ActivePStroke = nil end
+
+                        local Dur = (Internal.IsLoadingConfig or not MainFrame.Visible or not PinnedPage.Visible) and 0 or 0.14
+                        ActivePBg = Tween(SwitchBg, Dur, {BackgroundColor3 = NewVal and Theme.Accent or Theme.ToggleOff})
+                        ActivePKnob = Tween(Knob, Dur, {Position = NewVal and UDim2.new(1, -17, 0.5, -7) or UDim2.new(0, 3, 0.5, -7)})
                         if not (DragState.Active and DragState.Item and DragState.Item.Key == KeyName) then
-                            Tween(Stroke, 0.14, {Color = NewVal and Theme.Accent or Theme.Stroke})
+                            ActivePStroke = Tween(Stroke, Dur, {Color = NewVal and Theme.Accent or Theme.Stroke})
                         end
                     end
+
 
                     local CardEntry = {
                         Key = KeyName,
