@@ -4410,6 +4410,15 @@ function Library:CreateWindow(Config)
                     State = false
                     ToggleObj.CurrentValue = false
                     UpdateVisual(false, true)
+                if (GlobalPaused or (TabEntry and TabEntry.Active == true)) and State == true then
+                    State = false
+                    ToggleObj.CurrentValue = false
+                    UpdateVisual(false, true)
+                    if type(Opts.Callback) == "function" then
+                        task.defer(function() pcall(Opts.Callback, false) end)
+                    end
+                end
+
                 end
             end
 
